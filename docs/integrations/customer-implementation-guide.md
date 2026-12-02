@@ -313,7 +313,7 @@ interpreter and user paths:
     <string>heartwood.cli</string>
     <string>serve-recall</string>
     <string>--db</string>
-    <string>/Users/alex/Library/Application Support/Heartwood/heartwood.db</string>
+    <string>/absolute/path/to/home/Library/Application Support/Heartwood/heartwood.db</string>
     <string>--tenant</string>
     <string>tenant:ops</string>
     <string>--host</string>
@@ -321,18 +321,18 @@ interpreter and user paths:
     <string>--port</string>
     <string>8765</string>
     <string>--token-file</string>
-    <string>/Users/alex/Library/Application Support/Heartwood/recall.token</string>
+    <string>/absolute/path/to/home/Library/Application Support/Heartwood/recall.token</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/alex/Library/Application Support/Heartwood</string>
+  <string>/absolute/path/to/home/Library/Application Support/Heartwood</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/Users/alex/Library/Logs/Heartwood/recall.out.log</string>
+  <string>/absolute/path/to/home/Library/Logs/Heartwood/recall.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/alex/Library/Logs/Heartwood/recall.err.log</string>
+  <string>/absolute/path/to/home/Library/Logs/Heartwood/recall.err.log</string>
 </dict>
 </plist>
 ```

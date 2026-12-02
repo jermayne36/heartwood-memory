@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -16,22 +17,37 @@ import tempfile
 import time
 from pathlib import Path
 
+from heartwood import Heartwood
+from heartwood.key_custody import root_to_b64
+from heartwood.policy import Principal
+
+from hook import CUSTODY_ROOT_ENV, load_custodian
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--herdr", required=True)
     args = parser.parse_args()
     binary = str(Path(args.herdr).resolve(strict=True))
-    plugin = Path(__file__).parent.resolve()
+    checkout_plugin = Path(__file__).parent.resolve()
     # Keep the Unix socket below the macOS sockaddr_un path-length limit.
     root = Path(tempfile.mkdtemp(prefix="hw-herdr-", dir="/tmp"))
+    plugin = root / "plugin"
+    shutil.copytree(checkout_plugin, plugin)
+    manifest = plugin / "herdr-plugin.toml"
+    manifest.write_text(manifest.read_text().replace(
+        '"python3"', json.dumps(sys.executable),
+    ))
     repo = root / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     env = {**os.environ, "XDG_CONFIG_HOME": str(root / "config"),
-           "XDG_STATE_HOME": str(root / "state"), "HERDR_BIN_PATH": binary,
-           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+           "XDG_STATE_HOME": str(root / "state"), "HERDR_BIN_PATH": binary}
     env.pop("HERDR_SOCKET_PATH", None)
+    env.pop(CUSTODY_ROOT_ENV, None)
+    env.pop("HEARTWOOD_KEY_CUSTODY_KEY_ID", None)
+    # Only this disposable server and its stub panes inherit the synthetic root.
+    server_env = {CUSTODY_ROOT_ENV: root_to_b64(secrets.token_bytes(32))}
     # Only the explicit test socket is addressed. Never attach to the user's session.
     def call(*parts, quiet=False):
         result = subprocess.run([binary, *parts], env=env, check=True,
@@ -64,7 +80,7 @@ def main():
     shutil.copyfile(root / "claude", root / "codex")
     (root / "codex").chmod(0o700)
     with (root / "server.log").open("w") as log:
-        server = subprocess.Popen([binary, "--session", "proof", "server"], env=env,
+        server = subprocess.Popen([binary, "--session", "proof", "server"], env=env | server_env,
                                   stdout=log, stderr=log)
         try:
             wait_for(lambda: Path(env["HERDR_SOCKET_PATH"]).exists(), "isolated server ready")
@@ -83,14 +99,16 @@ def main():
             def logs():
                 return call("plugin", "log", "list", "--plugin", "heartwood.memory", quiet=True)["logs"]
 
-            def committed():
+            def committed(count):
                 rows = logs()
                 failed = [row for row in rows if row["status"] == "failed"]
                 if failed:
                     raise RuntimeError(json.dumps(failed))
-                return any('"remembered"' in row.get("stdout", "") for row in rows)
+                return sum('"remembered"' in row.get("stdout", "") for row in rows) == count
 
-            wait_for(committed, "first pane signed handoff committed")
+            wait_for(lambda: committed(1), "first pane signed handoff committed")
+            call("agent", "prompt", first, "finish")
+            wait_for(lambda: committed(2), "first pane's second signed handoff committed")
             second = call("pane", "split", first, "--direction", "right", "--cwd", str(repo),
                           "--env", "HERDR_BIN_PATH=" + binary)["pane"]["pane_id"]
             call("pane", "run", second, shlex.quote(str(root / "codex")))
@@ -109,18 +127,20 @@ def main():
                 print(json.dumps({key: row[key] for key in
                                   ("event", "status", "exit_code", "stdout")}), flush=True)
                 assert row["status"] == "succeeded", row
-            from heartwood import Heartwood
-            from heartwood.policy import Principal
-
-            db = Heartwood(path=root / "shared.db", tenant="tenant:smoke")
+            db = Heartwood(path=root / "shared.db", tenant="tenant:smoke",
+                           key_custodian=load_custodian(server_env))
             try:
-                note = db.recall("Herdr handoff", principal=Principal("codex", "tenant:smoke"))["results"][0]
-                assert note["created_by"] == "claude"
-                assert note["signature_valid_at_serve"] is True
-                assert note["content_hash_match_at_serve"] is True
-                print(json.dumps({key: note[key] for key in
-                                  ("id", "created_by", "signature_valid_at_serve",
-                                   "content_hash_match_at_serve")}), flush=True)
+                notes = db.recall("Herdr handoff", principal=Principal("codex", "tenant:smoke"))["results"]
+                assert len(notes) == 2
+                assert len({note["producer_key_fingerprint"] for note in notes}) == 1
+                for note in notes:
+                    assert note["created_by"] == "claude"
+                    assert note["signature_valid_at_serve"] is True
+                    assert note["content_hash_match_at_serve"] is True
+                    assert note["id"] in received
+                    print(json.dumps({key: note[key] for key in
+                                      ("id", "created_by", "signature_valid_at_serve",
+                                       "content_hash_match_at_serve")}), flush=True)
             finally:
                 db.close()
             print("HERDR_TWO_PANE_SIGNED_HANDOFF=PASS", flush=True)

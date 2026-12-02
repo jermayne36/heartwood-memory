@@ -32,7 +32,7 @@ printf '%s' 'replace-with-local-secret' > "$HOME/Library/Application Support/Hea
 
 Save as `~/Library/LaunchAgents/com.heartwood.recall.plist`. Replace the
 interpreter path with the absolute path from `python -c "import sys;
-print(sys.executable)"`.
+print(sys.executable)"`. Replace `/absolute/path/to/home` with your home directory.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -50,7 +50,7 @@ print(sys.executable)"`.
     <string>heartwood.cli</string>
     <string>serve-recall</string>
     <string>--db</string>
-    <string>/Users/alex/Library/Application Support/Heartwood/heartwood.db</string>
+    <string>/absolute/path/to/home/Library/Application Support/Heartwood/heartwood.db</string>
     <string>--tenant</string>
     <string>tenant:ops</string>
     <string>--host</string>
@@ -58,11 +58,11 @@ print(sys.executable)"`.
     <string>--port</string>
     <string>8765</string>
     <string>--token-file</string>
-    <string>/Users/alex/Library/Application Support/Heartwood/recall.token</string>
+    <string>/absolute/path/to/home/Library/Application Support/Heartwood/recall.token</string>
   </array>
 
   <key>WorkingDirectory</key>
-  <string>/Users/alex/Library/Application Support/Heartwood</string>
+  <string>/absolute/path/to/home/Library/Application Support/Heartwood</string>
 
   <key>RunAtLoad</key>
   <true/>
@@ -70,9 +70,9 @@ print(sys.executable)"`.
   <true/>
 
   <key>StandardOutPath</key>
-  <string>/Users/alex/Library/Logs/Heartwood/recall.out.log</string>
+  <string>/absolute/path/to/home/Library/Logs/Heartwood/recall.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/alex/Library/Logs/Heartwood/recall.err.log</string>
+  <string>/absolute/path/to/home/Library/Logs/Heartwood/recall.err.log</string>
 </dict>
 </plist>
 ```
