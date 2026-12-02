@@ -2,6 +2,40 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
+## [0.2.11] - 2026-11-26
+
+### Security
+- A server without a custody root now raises a configuration error when it
+  reads or writes a subject with a wrapped data-encryption key. The error names
+  `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and `HEARTWOOD_KEY_CUSTODY_KEY_ID`. In 0.2.10,
+  reads without the root silently skipped memories they could not decrypt, and
+  writes to wrapped subjects used a fixed, non-secret encryption key. If a
+  subject received those writes, `forget(subject, mode="hard")` purges its
+  memory rows from the active store, including valid memories for that subject
+  and memories that name it as an alias. It also purges their provenance
+  descendants, including those under other subjects, and permanently
+  tombstones the subject so later writes that name it are refused.
+  Bulk rewrap also refuses wrapped keys when it lacks the old custody needed
+  to unwrap them.
+- Hard erasure stays final when another process writes to the same store. Before, a write that was in progress when `forget(mode="hard")` ran could still land a row for the erased subject after the receipt was issued, and the first write for a new subject could overwrite the erasure's shredded-key tombstone with a working key. Now:
+  - `remember()` checks inside its write transaction that no subject it names (the subject or any `subject_ids` alias) has been erased, and raises `KeyError` if one has. A later write that names an erased alias is refused the same way.
+  - `remember(derived_from=...)` raises `RuntimeError` if a parent it read was deleted before the write committed.
+  - `forget(mode="hard")` selects the rows to purge again, in one transaction, after the key is shredded.
+  - A key is never written over a shredded tombstone. When two writers create a new subject's first key at once, both use the same key.
+  - With the sqlite-vec index, no vector is stored for a row that is already gone, and a process that opened the store before another process created the vector table can now remove vectors from it.
+- `remember()` writes the row, its provenance edges, its lineage and its audit row in one transaction, with or without `supersedes`.
+- `forget(mode="hard")` no longer leaves sqlite-vec vectors behind. These vectors are embeddings of the erased plaintext, stored in the shared database file. Before, a process that crashed between the row purge and vector removal kept them, and so did any purge by a process using the default numpy index. Reopening the store kept them as well. Now:
+  - The purge deletes the purged rows' vectors in the same transaction as the rows, whichever index the erasing process uses.
+  - If the store holds a vector table and sqlite-vec cannot be loaded (the `recall` extra is missing, or this Python's `sqlite3` cannot load extensions), `forget(mode="hard")` raises `RuntimeError` before shredding the key, so nothing changes. If the table appears after that check, the purge raises and rolls back. The key stays shredded, the rows stay unreadable and no receipt is issued. Install the extra and call `forget` again to finish the purge.
+  - Opening a store with `index="sqlite-vec"` drops every vector whose memory row is gone, including vectors an earlier version left behind.
+
+### Fixed
+- A store that already held sqlite-vec vectors can be opened with `index="sqlite-vec"` again. Opening it used to fail with `UNIQUE constraint failed on heartwood_vec primary key`, because vec0 ignores `INSERT OR REPLACE`. A vector is now replaced by deleting the old one first, in the same transaction.
+
+### Changed
+- `Store.insert_memory` is removed: every write goes through `Store.insert_memory_superseding`. `Store.put_key` returns `False` instead of reactivating a shredded subject. `Store.create_key` and `Store.purge_subject` are new.
+- `Store.require_vector_erasure`, `Store.drop_orphan_vectors`, `Store.vector_table_exists`, `Store.sqlite_vec` and `heartwood.store.load_sqlite_vec` are new. `SqliteVecIndex` loads sqlite-vec through the store and re-adds vectors on rebuild only while their rows exist.
+
 ## [0.2.10] - 2026-10-09
 
 ### Security
