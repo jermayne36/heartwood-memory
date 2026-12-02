@@ -3,7 +3,7 @@
 A thin, evaluation-only [Agent Plugins 1.0](https://agent-plugins.org/) package for
 GitHub Copilot in VS Code, Copilot CLI, and the GitHub Copilot app. It bundles one
 recall skill and a local stdio MCP configuration. Client support for each
-component varies; see the verification record below.
+component varies.
 
 ## Install for one developer
 
@@ -161,9 +161,7 @@ a process sandbox or a security certification.
 
 ## Verification and sources
 
-The handback in [`docs/handoff/HANDBACK-HW-AGENT-PLUGIN.md`](../../docs/handoff/HANDBACK-HW-AGENT-PLUGIN.md)
-records actual client coverage and fresh schema/MCP/test evidence. Unverified
-clients are not implied by the portable format.
+Unverified clients are not implied by the portable format.
 
 - [Agent Plugins 1.0 specification](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md)
 - [VS Code plugin installation](https://code.visualstudio.com/docs/agent-customization/agent-plugins)
