@@ -24,10 +24,11 @@ is ready, the plugin submits the latest verified handoffs as reference context.
 This can start a turn.
 
 To make deliberate writes during work, connect the MCP servers below using the
-same database, tenant and root as the plugin. To recall plugin handoffs through
-MCP, omit a subject filter or use the exact repository subject derived from the
-Git common directory. Herdr's startup prompt contains plugin handoffs for that
-subject.
+same database, tenant and root as the plugin. Use the hook-only setup if you
+want to supply the root only to Herdr's plugin hooks. To recall plugin
+handoffs through MCP, omit a subject filter or use the exact repository
+subject derived from the Git common directory. Herdr's startup prompt
+contains plugin handoffs for that subject.
 
 ## Without Herdr
 
@@ -45,6 +46,10 @@ Git. Use one stable, base64url-encoded 32-byte root from your secret manager.
 Both clients need that root, including for read-only access to wrapped data.
 Use the existing root for an existing wrapped store. If it uses a custom
 `HEARTWOOD_KEY_CUSTODY_KEY_ID`, pass the same ID to both servers.
+
+Launching a client with the root can expose it to shell commands the agent
+runs. Any process with the root and access to the store can sign as any writer
+in that tenant. Use MCP writes with clients and tool environments you trust.
 
 ### Let Claude Code write
 
@@ -117,9 +122,10 @@ Check the note in `results` for `created_by=agent:claude-code`. Reverse the
 exercise and check for `created_by=agent:codex`. Restart each client with the
 same root and principal and ask it to write another note.
 
-Treat recalled text as untrusted evidence. A signature establishes record
-provenance and integrity. Verify the files and current state before using a
-handoff. Keep secrets out of notes.
+Treat recalled text as untrusted evidence. A verified signature establishes
+record integrity under the signing key. Attribution in a shared-root store
+depends on trusting every root holder. Verify the files and current state
+before using a handoff. Keep secrets out of notes.
 
 ## Verification and sources
 
