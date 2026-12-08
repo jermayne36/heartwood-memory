@@ -658,6 +658,9 @@ def write_output(args: argparse.Namespace, payload: dict) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Heartwood Memory CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    from .connect import add_arguments
+
+    add_arguments(subparsers.add_parser("connect", help="Connect installed MCP tools to one shared local store."))
 
     ingest = subparsers.add_parser(
         "import-markdown",
@@ -1015,6 +1018,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> None:
+    command_args = sys.argv[1:] if argv is None else argv
+    if command_args and command_args[0] == "connect":
+        from .connect import main as connect_main
+
+        connect_main(command_args[1:])
+        return
     args = parse_args(argv)
     try:
         payload = args.handler(args)

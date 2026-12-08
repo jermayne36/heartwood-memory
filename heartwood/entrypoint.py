@@ -130,6 +130,11 @@ def offline_main(argv: list[str] | None = None) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "connect":
+        from .connect import main as connect_main
+
+        connect_main(sys.argv[2:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] in _OFFLINE_COMMANDS:
         offline_main(sys.argv[1:])
         return

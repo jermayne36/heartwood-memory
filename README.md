@@ -179,6 +179,7 @@ Details: [Recall visibility and retirement](docs/api/recall-visibility-and-retir
 
 ## Key docs
 
+- [Connect coding tools to one shared memory](docs/integrations/connect.md)
 - [MCP quickstart](docs/integrations/mcp-quickstart.md)
 - [VS Code + GitHub Copilot MCP](docs/integrations/vscode-copilot.md)
 - [Rotation-continuity demo](examples/rotation-continuity/README.md)
