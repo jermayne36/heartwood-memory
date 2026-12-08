@@ -230,8 +230,30 @@ def _check(tool: str, home: Path, remote: str, environment_keys: set[str]) -> bo
     print(f'{tool}: {variable}: {"set" if variable in environment_keys else "not set"}')
     print(f'  config: {path}')
     try:
-        item = plan(tool, None, None, home, None, remote=remote)
-        configured = item.before == item.after
+        if tool == 'opencode':
+            # Inspect either supported file layout without launching the CLI.
+            # Even a version probe is unnecessary in a presence-only check.
+            _regular(path)
+            before = _read(path)
+            configured = False
+            conflict = False
+            for major in (1, 2):
+                entry = remote_entry(tool, remote)
+                if major == 1:
+                    entry['enabled'] = True
+                keys = ('mcp', 'heartwood') if major == 1 else ('mcp', 'servers', 'heartwood')
+                try:
+                    configured = merge_json(before, keys, entry) == before
+                except ConfigError:
+                    conflict = True
+                    continue
+                if configured:
+                    break
+            if not configured and conflict:
+                raise ConfigError('conflicting or invalid opencode config')
+        else:
+            item = plan(tool, None, None, home, None, remote=remote)
+            configured = item.before == item.after
         print('  heartwood: configured' if configured else '  heartwood: not configured')
         return configured
     except (ConfigError, OSError, UnicodeError):

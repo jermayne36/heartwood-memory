@@ -80,6 +80,8 @@ def test_golden_config_preview_backup_idempotence(home, capsys, tool):
     'https://memory.example.com:invalid/mcp', 'https://memory.example.com:0/mcp',
     'http://localhost.example.com/mcp', 'http://127.0.0.1.example.com/mcp',
     'https://memory.example.com/\nprivate', 'https://memory.example.com\\@localhost/mcp',
+    'https://memory.example.com/${HOME}/mcp', 'https://${HOST}/mcp',
+    'https://memory.example.com/{env:API_KEY}/mcp',
 ])
 def test_refusal_positive_controls(home, capsys, url):
     with pytest.raises(SystemExit) as error:
@@ -126,6 +128,7 @@ def test_presence_check_never_reads_token_values(home, monkeypatch, capsys):
     args = ['--remote', URL, '--tools', ','.join(GOLDEN)]
     main(args)
     main([*args, '--write'])
+    monkeypatch.setattr('heartwood.connect._version_major', lambda *args: pytest.fail('check launched a version subprocess'))
     main([*args, '--check'])
     output = capsys.readouterr().out
     assert 'HEARTWOOD_TOKEN_CLAUDE_CODE: set' in output

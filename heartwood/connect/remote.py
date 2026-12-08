@@ -26,7 +26,7 @@ def validate_url(url: str) -> str:
         parsed = urlsplit(url)
         host = parsed.hostname
         if (not host or parsed.username is not None or parsed.password is not None
-                or '?' in url or '#' in url or '\\' in url or parsed.port == 0):
+                or any(char in url for char in '?#\\${}') or parsed.port == 0):
             raise ValueError
         loopback = host.lower() == 'localhost'
         if not loopback:
@@ -37,7 +37,7 @@ def validate_url(url: str) -> str:
         if parsed.scheme != 'https' and not (parsed.scheme == 'http' and loopback):
             raise ValueError
     except ValueError as exc:
-        raise ConfigError('remote URL must use HTTPS (HTTP only on loopback), with no credentials, query, or fragment') from exc
+        raise ConfigError('remote URL must use HTTPS (HTTP only on loopback), with no credentials, query, fragment, or variable template') from exc
     return url
 
 

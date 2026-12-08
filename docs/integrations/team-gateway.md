@@ -48,7 +48,8 @@ seats. This is gateway attribution, rather than end-to-end signatures from each
 machine.
 
 URLs must use HTTPS, except HTTP on a literal loopback address or `localhost`.
-URLs containing usernames, passwords, query strings, or fragments are refused.
+URLs containing usernames, passwords, query strings, fragments, or variable
+templates such as `${NAME}` are refused.
 Preview, backup, conflict handling, and repeat runs work as described in
 [connect](connect.md#credentials-and-changes). An existing, different
 `heartwood` entry is preserved; reconcile it manually before retrying.
@@ -58,6 +59,8 @@ Preview, backup, conflict handling, and repeat runs work as described in
 `--check` reports `set` or `not set` using environment names only, and shows the
 config location and whether the expected entry is present. Empty variables count
 as set. It makes no network request and does not test authentication or reachability.
+It exits 1 if an expected entry is missing, conflicting, or invalid. An unset
+variable is reported without changing the exit status.
 After supplying the variable and restarting the tool, inspect the tool list:
 
 - Claude Code: open `/mcp`, select `heartwood`, and inspect its tools.
@@ -88,7 +91,8 @@ If a reference expands to empty, confirm it is supplied to the tool process,
 not only another shell. Claude Code deliberately empties certain built-in
 credential names in remote URLs and headers, including `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN`, and `NPM_TOKEN`. Use the dedicated Heartwood names above;
-they are outside that documented reserved set. `--check` cannot distinguish an
+`HEARTWOOD_TOKEN_CLAUDE_CODE` expanded in the Claude Code 2.1.339 round-trip test. If a later version
+empties one, choose another custom name and update its reference. `--check` cannot distinguish an
 empty value from a nonempty one. For Cursor, use `${env:NAME}`; for Claude Code
 and Copilot, use `${NAME}`. GUI tools may need a restart or a secret-manager launch
 integration to inherit the variable.
