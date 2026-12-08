@@ -11,6 +11,9 @@ VARIABLES = {
     'codex': 'HEARTWOOD_TOKEN_CODEX',
     'cursor': 'HEARTWOOD_TOKEN_CURSOR',
     'copilot': 'HEARTWOOD_TOKEN_COPILOT',
+    'gemini': 'HEARTWOOD_TOKEN_GEMINI',
+    'opencode': 'HEARTWOOD_TOKEN_OPENCODE',
+    'hermes': 'HEARTWOOD_TOKEN_HERMES',
 }
 COPILOT_DOCS = 'https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers'
 
@@ -43,8 +46,14 @@ def entry(tool: str, url: str) -> dict:
     if tool == 'codex':
         return {'url': url, 'bearer_token_env_var': variable}
     reference = '${env:' + variable + '}' if tool == 'cursor' else '${' + variable + '}'
+    if tool == 'opencode':
+        reference = '{env:' + variable + '}'
     result = {'url': url, 'headers': {'Authorization': 'Bearer ' + reference}}
-    if tool != 'cursor':
+    if tool == 'gemini':
+        result['httpUrl'] = result.pop('url')
+    elif tool == 'opencode':
+        result.update(type='remote', oauth=False)
+    elif tool not in ('cursor', 'hermes'):
         result['type'] = 'http'
     if tool == 'copilot':
         result['tools'] = ['*']

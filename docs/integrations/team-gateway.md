@@ -23,13 +23,17 @@ file. Connect writes only references and never reads these variables' values.
 | Codex | `~/.codex/config.toml` | `HEARTWOOD_TOKEN_CODEX` | `bearer_token_env_var = "HEARTWOOD_TOKEN_CODEX"` |
 | Cursor / legacy `cursor-agent` | `~/.cursor/mcp.json` | `HEARTWOOD_TOKEN_CURSOR` | `${env:HEARTWOOD_TOKEN_CURSOR}` in the Authorization header |
 | Copilot CLI / VS Code Copilot runtime | `~/.copilot/mcp-config.json` | `HEARTWOOD_TOKEN_COPILOT` | `${HEARTWOOD_TOKEN_COPILOT}` in the Authorization header |
+| Gemini CLI | `~/.gemini/settings.json` | `HEARTWOOD_TOKEN_GEMINI` | `${HEARTWOOD_TOKEN_GEMINI}` in the Authorization header |
+| opencode | `~/.config/opencode/opencode.json` | `HEARTWOOD_TOKEN_OPENCODE` | `{env:HEARTWOOD_TOKEN_OPENCODE}` in the Authorization header |
+| Hermes | `~/.hermes/config.yaml` | `HEARTWOOD_TOKEN_HERMES` | `${HEARTWOOD_TOKEN_HERMES}` in the Authorization header |
 
 `CODEX_HOME` and `COPILOT_HOME` override their respective default directories.
 `--tools vscode` is an alias for `copilot`: these use the same native Copilot
 runtime configuration, so selecting both writes one entry. The deprecated
-editor-managed `.vscode/mcp.json` format is not written. Gemini, opencode and
-Hermes are skipped in remote mode until their remote reference formats are
-verified. Missing installations are also skipped.
+editor-managed `.vscode/mcp.json` format is not written. Missing installations
+are skipped. As in local mode, opencode v1 and v2 use their respective containers;
+`XDG_CONFIG_HOME` and `HERMES_HOME` override the default locations. Hermes config
+editing requires PyYAML in Heartwood's Python environment.
 
 Remote mode uses user config only; `--db`, `--project`, and `--tenant` cannot be
 combined with it. It sets no database path, tenant, principal, or custody variable:
@@ -63,6 +67,11 @@ After supplying the variable and restarting the tool, inspect the tool list:
   Grok Build; verify which binary and config your installed version reads.
 - Copilot CLI: use `/mcp get heartwood` for its tools, or `/mcp list` for status.
   In VS Code, use the Copilot session's MCP server actions to inspect the server.
+- Gemini CLI: open `/mcp` to inspect connected tools.
+- opencode: use `opencode mcp list` for connection status, then inspect the tools
+  in a session.
+- Hermes: run `/reload mcp` after changing config, then inspect the registered
+  `mcp__heartwood__*` tools in the session.
 
 Then ask one tool to remember a harmless note and another to recall it, including
 the returned `created_by`. A written config alone does not verify a round trip.
@@ -90,4 +99,9 @@ Formats verified against the official documentation on 2026-12-08:
 [Cursor](https://cursor.com/docs/context/mcp),
 [Cursor CLI](https://cursor.com/docs/cli/mcp),
 [VS Code Copilot](https://code.visualstudio.com/docs/copilot/reference/mcp-configuration),
-and [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers).
+[Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers),
+[Gemini MCP](https://geminicli.com/docs/tools/mcp-server/) and
+[settings expansion](https://geminicli.com/docs/get-started/configuration/),
+[opencode](https://opencode.ai/docs/mcp-servers/) and its
+[v1 schema](https://github.com/anomalyco/opencode/blob/v1.18.25/packages/web/src/content/docs/mcp-servers.mdx),
+and [Hermes](https://hermesagent.com/docs/reference/mcp-config-reference).

@@ -78,6 +78,14 @@ def _installed(tool: str, home: Path) -> bool:
     return any(shutil.which(b) for b in binaries[tool]) or (home / directories[tool]).is_dir()
 
 
+def _opencode_major() -> int:
+    binary = shutil.which('opencode')
+    major = _version_major(binary) if binary else None
+    if major not in (1, 2):
+        raise ConfigError('cannot determine supported opencode version (1 or 2)')
+    return major
+
+
 def _entry(tool: str, db: Path, tenant: str, *, project: Path | None) -> tuple[dict, str, str]:
     env = {
         'HEARTWOOD_DB_PATH': str(db),
@@ -104,10 +112,7 @@ def _entry(tool: str, db: Path, tenant: str, *, project: Path | None) -> tuple[d
         entry['tools'] = ['*']
     if tool == 'opencode':
         entry = {'type': 'local', 'command': [sys.executable, '-m', 'heartwood.adapters.mcp_server'], 'environment': env}
-        binary = shutil.which('opencode')
-        major = _version_major(binary) if binary else None
-        if major not in (1, 2):
-            raise ConfigError('cannot determine supported opencode version (1 or 2)')
+        major = _opencode_major()
         if major == 1:
             entry['enabled'] = True
         note = f'opencode v{major} schema'
@@ -133,6 +138,11 @@ def plan(tool: str, db: Path | None, tenant: str | None, home: Path, project: Pa
     before = _read(path)
     if remote:
         entry, mode, note = remote_entry(tool, remote), 'write', ''
+        if tool == 'opencode':
+            major = _opencode_major()
+            if major == 1:
+                entry['enabled'] = True
+            note = f'opencode v{major} schema'
     else:
         entry, mode, note = _entry(tool, db, tenant, project=project)
     if tool == 'codex':

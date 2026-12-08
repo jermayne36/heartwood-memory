@@ -21,8 +21,11 @@ GOLDEN = {
     'codex': {'url': URL, 'bearer_token_env_var': 'HEARTWOOD_TOKEN_CODEX'},
     'cursor': {'url': URL, 'headers': {'Authorization': 'Bearer ${env:HEARTWOOD_TOKEN_CURSOR}'}},
     'copilot': {'type': 'http', 'url': URL, 'headers': {'Authorization': 'Bearer ${HEARTWOOD_TOKEN_COPILOT}'}, 'tools': ['*']},
+    'gemini': {'httpUrl': URL, 'headers': {'Authorization': 'Bearer ${HEARTWOOD_TOKEN_GEMINI}'}},
+    'opencode': {'type': 'remote', 'url': URL, 'oauth': False, 'headers': {'Authorization': 'Bearer {env:HEARTWOOD_TOKEN_OPENCODE}'}, 'enabled': True},
+    'hermes': {'url': URL, 'headers': {'Authorization': 'Bearer ${HEARTWOOD_TOKEN_HERMES}'}},
 }
-PATHS = {'claude-code': '.claude.json', 'codex': '.codex/config.toml', 'cursor': '.cursor/mcp.json', 'copilot': '.copilot/mcp-config.json'}
+PATHS = {'claude-code': '.claude.json', 'codex': '.codex/config.toml', 'cursor': '.cursor/mcp.json', 'copilot': '.copilot/mcp-config.json', 'gemini': '.gemini/settings.json', 'opencode': '.config/opencode/opencode.json', 'hermes': '.hermes/config.yaml'}
 
 
 @pytest.fixture
@@ -31,6 +34,8 @@ def home(tmp_path, monkeypatch):
     for name in ('CODEX_HOME', 'COPILOT_HOME', 'XDG_CONFIG_HOME', 'HERMES_HOME'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr('heartwood.connect._installed', lambda *args: True)
+    monkeypatch.setattr('heartwood.connect._version_major', lambda *args: 1)
+    monkeypatch.setattr('heartwood.connect.shutil.which', lambda *args: '/bin/true')
     monkeypatch.setattr(socket, 'create_connection', lambda *a, **k: pytest.fail('network request'))
     return tmp_path
 
@@ -51,6 +56,10 @@ def test_golden_config_preview_backup_idempotence(home, capsys, tool):
     if tool == 'codex':
         assert text == '[mcp_servers.heartwood]\nurl = "https://memory.example.com/mcp"\nbearer_token_env_var = "HEARTWOOD_TOKEN_CODEX"\n'
         parsed = tomllib.loads(text)['mcp_servers']['heartwood']
+    elif tool == 'hermes':
+        parsed = pytest.importorskip('yaml').safe_load(text)['mcp_servers']['heartwood']
+    elif tool == 'opencode':
+        parsed = json.loads(text)['mcp']['heartwood']
     else:
         parsed = json.loads(text)['mcpServers']['heartwood']
     assert parsed == GOLDEN[tool]
@@ -123,7 +132,7 @@ def test_presence_check_never_reads_token_values(home, monkeypatch, capsys):
     assert 'HEARTWOOD_TOKEN_CODEX: not set' in output
     assert 'HEARTWOOD_TOKEN_CURSOR: set' in output
     assert 'HEARTWOOD_TOKEN_COPILOT: not set' in output
-    assert output.count('heartwood: configured') == 4
+    assert output.count('heartwood: configured') == 7
     assert 'no network request' in output
     assert 'throwaway-token-sentinel-7c6a60c1' not in output
     for path in home.rglob('*'):
@@ -143,11 +152,16 @@ def test_check_reports_missing_config_without_writing(home, capsys):
 def test_existing_settings_preserved_and_conflict_check_redacted(home, capsys, tool):
     path = home / PATHS[tool]
     path.parent.mkdir(parents=True, exist_ok=True)
-    before = '# keep\n[mcp_servers.other]\nurl = "https://other.example/mcp"\n' if tool == 'codex' else '{"unrelated":"keep", "mcpServers":{"other":{"private":"keep"}}}\n'
+    if tool == 'codex':
+        before = '# keep\n[mcp_servers.other]\nurl = "https://other.example/mcp"\n'
+    elif tool == 'hermes':
+        before = 'unrelated: keep\nmcp_servers:\n  other:\n    private: keep\n'
+    else:
+        before = '{"unrelated":"keep", "mcpServers":{"other":{"private":"keep"}}}\n'
     path.write_text(before)
     args = ['--remote', URL, '--tools', tool, '--write']
     main(args)
-    assert before.strip() in path.read_text() if tool == 'codex' else '"unrelated":"keep"' in path.read_text()
+    assert before.strip() in path.read_text() if tool in ('codex', 'hermes') else '"unrelated":"keep"' in path.read_text()
     backup = list(path.parent.glob(path.name + '.heartwood-backup-*'))
     assert backup[0].read_text() == before
     original = path.read_text()
@@ -161,8 +175,13 @@ def test_copilot_and_vscode_share_one_destination(home, capsys):
     main(['--remote', URL, '--tools', 'vscode,copilot', '--write'])
     assert capsys.readouterr().out.count('written; backup:') == 1
     assert not (home / '.vscode').exists()
-    main(['--remote', URL, '--tools', 'gemini,opencode,hermes'])
-    assert capsys.readouterr().out.count('remote environment-reference format not verified; skipped') == 3
+
+
+def test_opencode_v2_remote_container(home, monkeypatch):
+    monkeypatch.setattr('heartwood.connect._version_major', lambda *args: 2)
+    main(['--remote', URL, '--tools', 'opencode', '--write'])
+    entry = json.loads((home / PATHS['opencode']).read_text())['mcp']['servers']['heartwood']
+    assert entry == {key: value for key, value in GOLDEN['opencode'].items() if key != 'enabled'}
 
 
 def test_remote_cli_output_does_not_contain_environment_tokens(tmp_path):
