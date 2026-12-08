@@ -1,0 +1,178 @@
+"""Remote setup writes only references in disposable user homes."""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from heartwood.connect import main, plan  # noqa: E402
+from heartwood.connect.remote import VARIABLES  # noqa: E402
+
+URL = 'https://memory.example.com/mcp'
+GOLDEN = {
+    'claude-code': {'type': 'http', 'url': URL, 'headers': {'Authorization': 'Bearer ${HEARTWOOD_TOKEN_CLAUDE_CODE}'}},
+    'codex': {'url': URL, 'bearer_token_env_var': 'HEARTWOOD_TOKEN_CODEX'},
+    'cursor': {'url': URL, 'headers': {'Authorization': 'Bearer ${env:HEARTWOOD_TOKEN_CURSOR}'}},
+    'copilot': {'type': 'http', 'url': URL, 'headers': {'Authorization': 'Bearer ${HEARTWOOD_TOKEN_COPILOT}'}, 'tools': ['*']},
+}
+PATHS = {'claude-code': '.claude.json', 'codex': '.codex/config.toml', 'cursor': '.cursor/mcp.json', 'copilot': '.copilot/mcp-config.json'}
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    for name in ('CODEX_HOME', 'COPILOT_HOME', 'XDG_CONFIG_HOME', 'HERMES_HOME'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr('heartwood.connect._installed', lambda *args: True)
+    monkeypatch.setattr(socket, 'create_connection', lambda *a, **k: pytest.fail('network request'))
+    return tmp_path
+
+
+@pytest.mark.parametrize('tool', GOLDEN)
+def test_golden_config_preview_backup_idempotence(home, capsys, tool):
+    args = ['--remote', URL, '--tools', tool]
+    main(args)
+    preview = capsys.readouterr().out
+    assert VARIABLES[tool] in preview and URL in preview
+    assert 'Dry run' in preview
+    path = home / PATHS[tool]
+    assert not path.exists()
+    main([*args, '--write'])
+    written = capsys.readouterr().out
+    assert 'written; backup:' in written
+    text = path.read_text()
+    if tool == 'codex':
+        assert text == '[mcp_servers.heartwood]\nurl = "https://memory.example.com/mcp"\nbearer_token_env_var = "HEARTWOOD_TOKEN_CODEX"\n'
+        parsed = tomllib.loads(text)['mcp_servers']['heartwood']
+    else:
+        parsed = json.loads(text)['mcpServers']['heartwood']
+    assert parsed == GOLDEN[tool]
+    assert path.stat().st_mode & 0o777 == 0o600
+    backup = list(path.parent.glob(path.name + '.heartwood-backup-*'))
+    assert len(backup) == 1 and backup[0].read_bytes() == b''
+    main([*args, '--write'])
+    assert 'already connected; unchanged' in capsys.readouterr().out
+    assert list(path.parent.glob(path.name + '.heartwood-backup-*')) == backup
+    assert path.read_text() == text
+    assert all(value not in text for value in ('HEARTWOOD_DB_PATH', 'HEARTWOOD_TENANT', 'HEARTWOOD_MCP_PRINCIPAL_ID', 'HEARTWOOD_KEY_CUSTODY_ROOT_B64'))
+
+
+@pytest.mark.parametrize('url', [
+    'http://memory.example.com/mcp', 'ftp://localhost/mcp', 'https:///mcp',
+    'https://user@memory.example.com/mcp', 'https://user:password@memory.example.com/mcp',
+    URL + '?token=not-a-real-secret', URL + '?', URL + '#fragment',
+    'https://memory.example.com:invalid/mcp', 'https://memory.example.com:0/mcp',
+    'http://localhost.example.com/mcp', 'http://127.0.0.1.example.com/mcp',
+    'https://memory.example.com/\nprivate', 'https://memory.example.com\\@localhost/mcp',
+])
+def test_refusal_positive_controls(home, capsys, url):
+    with pytest.raises(SystemExit) as error:
+        main(['--remote', url, '--write'])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert url not in output.err
+    assert 'not-a-real-secret' not in output.err
+    assert not list(home.iterdir())
+
+
+@pytest.mark.parametrize('url', ['http://127.0.0.1:8756/mcp', 'http://localhost/mcp', 'http://[::1]:8756/mcp', 'http://127.8.9.10/mcp', URL])
+def test_loopback_and_https_are_allowed(home, url):
+    main(['--remote', url, '--tools', 'codex', '--write'])
+    assert tomllib.loads((home / PATHS['codex']).read_text())['mcp_servers']['heartwood']['url'] == url
+
+
+@pytest.mark.parametrize('extra', [['--db', '/tmp/store'], ['--tenant', 'shared'], ['--project', '/tmp'], ['--check', '--write'], ['--token', 'sensitive-sentinel-ae31'], ['--write=sensitive-sentinel-ae31']])
+def test_incompatible_options_never_write_or_echo_unknown_values(home, capsys, extra):
+    with pytest.raises(SystemExit) as error:
+        main(['--remote', URL, '--write', *extra])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert 'sensitive-sentinel-ae31' not in output.err + output.out
+    assert not list(home.iterdir())
+
+
+def test_presence_check_never_reads_token_values(home, monkeypatch, capsys):
+    class KeysOnlySecrets(dict):
+        def __getitem__(self, key):
+            assert key not in VARIABLES.values(), 'token value read'
+            return super().__getitem__(key)
+
+        def get(self, key, default=None):
+            assert key not in VARIABLES.values(), 'token value read'
+            return super().get(key, default)
+
+    environment = dict(os.environ)
+    for variable in VARIABLES.values():
+        environment.pop(variable, None)
+    environment['HEARTWOOD_TOKEN_CLAUDE_CODE'] = 'throwaway-token-sentinel-7c6a60c1'
+    environment['HEARTWOOD_TOKEN_CURSOR'] = ''
+    monkeypatch.setattr(os, 'environ', KeysOnlySecrets(environment))
+    args = ['--remote', URL, '--tools', ','.join(GOLDEN)]
+    main(args)
+    main([*args, '--write'])
+    main([*args, '--check'])
+    output = capsys.readouterr().out
+    assert 'HEARTWOOD_TOKEN_CLAUDE_CODE: set' in output
+    assert 'HEARTWOOD_TOKEN_CODEX: not set' in output
+    assert 'HEARTWOOD_TOKEN_CURSOR: set' in output
+    assert 'HEARTWOOD_TOKEN_COPILOT: not set' in output
+    assert output.count('heartwood: configured') == 4
+    assert 'no network request' in output
+    assert 'throwaway-token-sentinel-7c6a60c1' not in output
+    for path in home.rglob('*'):
+        if path.is_file():
+            assert 'throwaway-token-sentinel-7c6a60c1' not in path.read_text()
+
+
+def test_check_reports_missing_config_without_writing(home, capsys):
+    with pytest.raises(SystemExit) as error:
+        main(['--remote', URL, '--tools', 'codex', '--check'])
+    assert error.value.code == 1
+    assert 'heartwood: not configured' in capsys.readouterr().out
+    assert not list(home.iterdir())
+
+
+@pytest.mark.parametrize('tool', GOLDEN)
+def test_existing_settings_preserved_and_conflict_check_redacted(home, capsys, tool):
+    path = home / PATHS[tool]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    before = '# keep\n[mcp_servers.other]\nurl = "https://other.example/mcp"\n' if tool == 'codex' else '{"unrelated":"keep", "mcpServers":{"other":{"private":"keep"}}}\n'
+    path.write_text(before)
+    args = ['--remote', URL, '--tools', tool, '--write']
+    main(args)
+    assert before.strip() in path.read_text() if tool == 'codex' else '"unrelated":"keep"' in path.read_text()
+    backup = list(path.parent.glob(path.name + '.heartwood-backup-*'))
+    assert backup[0].read_text() == before
+    original = path.read_text()
+    with pytest.raises(SystemExit):
+        main(['--remote', URL + '/other', '--tools', tool, '--check'])
+    assert path.read_text() == original
+    assert 'conflicting or invalid config' in capsys.readouterr().out
+
+
+def test_copilot_and_vscode_share_one_destination(home, capsys):
+    main(['--remote', URL, '--tools', 'vscode,copilot', '--write'])
+    assert capsys.readouterr().out.count('written; backup:') == 1
+    assert not (home / '.vscode').exists()
+    main(['--remote', URL, '--tools', 'gemini,opencode,hermes'])
+    assert capsys.readouterr().out.count('remote environment-reference format not verified; skipped') == 3
+
+
+def test_remote_cli_output_does_not_contain_environment_tokens(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    for directory in ('.claude', '.codex', '.cursor', '.copilot'):
+        (tmp_path / directory).mkdir()
+    tokens = {variable: 'test-token-' + os.urandom(32).hex() for variable in VARIABLES.values()}
+    environment = {'HOME': str(tmp_path), 'PATH': '', 'PYTHONPATH': str(root), **tokens}
+    for mode in ([], ['--write'], ['--check'], ['--write']):
+        done = subprocess.run([sys.executable, '-m', 'heartwood.entrypoint', 'connect', '--remote', URL, *mode], env=environment, text=True, capture_output=True)
+        assert done.returncode == 0, done.stderr
+        assert all(value not in done.stdout + done.stderr for value in tokens.values())
+    assert plan('codex', None, None, tmp_path, None, remote=URL).before == plan('codex', None, None, tmp_path, None, remote=URL).after
