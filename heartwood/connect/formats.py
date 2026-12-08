@@ -114,8 +114,9 @@ def merge_toml(text: str, entry: dict) -> str:
         for key, value in entry.items():
             if key != 'env':
                 lines.append(f'{key} = {json.dumps(value)}')
-        lines.append('\n[mcp_servers.heartwood.env]')
-        lines.extend(f'{key} = {json.dumps(value)}' for key, value in entry['env'].items())
+        if 'env' in entry:
+            lines.append('\n[mcp_servers.heartwood.env]')
+            lines.extend(f'{key} = {json.dumps(value)}' for key, value in entry['env'].items())
         result = text + ('\n' if text else '') + '\n'.join(lines) + '\n'
         tomllib.loads(result)
         return result

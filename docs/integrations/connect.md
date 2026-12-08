@@ -1,5 +1,7 @@
 # Connect coding tools to one local memory
 
+For tools on different machines, use [a remote gateway](team-gateway.md).
+
 Install Heartwood in a persistent Python environment, then preview the config
 changes for installed tools:
 
