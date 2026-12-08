@@ -24,7 +24,9 @@ custody root. Keep the store on one host's local disk, outside Git.
 Supply the **existing** `HEARTWOOD_KEY_CUSTODY_ROOT_B64` through your secret
 manager when launching each tool. Connect never opens the store or reads the
 root. Configs contain only the tool's variable reference; Codex uses `env_vars`
-to forward the named variable. Writers expose only `recall`, `remember`, and
+to forward the named variable. Codex marks Heartwood `required`, so Codex
+does not start when the Heartwood server cannot start; delete
+`required = true` from `[mcp_servers.heartwood]` to make it optional. Writers expose only `recall`, `remember`, and
 `health`. No delete/forget tool is enabled. Wrapped stores need the root for
 reading too. For a store with a custom custody key ID, supply that same ID in
 the server's launch environment; see the [custody guide](../security/key-custody.md).
@@ -36,6 +38,11 @@ settings, which may contain secrets. No file is created during a dry run.
 A backup for a new file is empty. Repeating the command creates no extra backups
 or changes. Restore an existing config by copying its reported backup over it;
 for a newly created config, remove the new file to undo the installation.
+With `--project`, configs and backups are written inside the project. The
+config holds this machine's absolute Python and store paths, and a backup
+holds the previous file's bytes. Keep both out of Git (for example, add
+`*.heartwood-backup-*` to `.gitignore`) and delete backups after checking the
+result. Written configs are owner-only (0600).
 
 Unrelated settings and comments are preserved. A different existing `heartwood`
 entry, invalid config, symlink, or unsupported format stops planning for the
@@ -68,7 +75,10 @@ flow-style YAML MCP mappings should be converted to block mappings first.
 VS Code's current Copilot user format differs from the editor compatibility
 format used for project settings. Validate the selected destination in your
 installed VS Code version; a written config alone does not prove a successful
-Copilot tool call. Organization policies may restrict MCP.
+Copilot tool call. Organization policies may restrict MCP. VS Code deprecates
+`.vscode/mcp.json` (Local harness, removal planned for February 2027).
+Copilot's own workspace file is the root `.mcp.json` that Claude Code also
+uses, so connect does not add a second Heartwood entry there.
 
 For a two-writer exercise, see [Claude Code and Codex sharing one
 memory](one-memory-claude-code-and-codex.md). Several processes may keep one
