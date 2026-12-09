@@ -16,7 +16,7 @@ from pathlib import Path
 from .formats import ConfigError, merge_json, merge_toml, merge_yaml
 from .remote import COPILOT_DOCS, VARIABLES, entry as remote_entry, validate_url
 
-TOOLS = ('claude-code', 'codex', 'cursor', 'vscode', 'gemini', 'opencode', 'hermes')
+TOOLS = ('claude-code', 'codex', 'cursor', 'vscode', 'gemini', 'agy', 'opencode', 'hermes')
 ROOT_VARIABLE = 'HEARTWOOD_KEY_CUSTODY_ROOT_B64'  # A name only; never looked up.
 DOCS = {
     'claude-code': 'https://code.claude.com/docs/en/mcp',
@@ -24,6 +24,7 @@ DOCS = {
     'cursor': 'https://cursor.com/docs/context/mcp',
     'vscode': 'https://code.visualstudio.com/docs/agents/reference/mcp-configuration',
     'gemini': 'https://geminicli.com/docs/tools/mcp-server/',
+    'agy': 'https://antigravity.google/docs/mcp/',
     'opencode': 'https://opencode.ai/docs/mcp-servers/',
     'hermes': 'https://hermesagent.com/docs/reference/mcp-config-reference',
     'copilot': COPILOT_DOCS,
@@ -56,6 +57,7 @@ def _location(tool: str, home: Path, project: Path | None) -> Path:
         'cursor': (project if project else home) / '.cursor/mcp.json',
         'vscode': project / '.vscode/mcp.json' if project else Path(os.environ.get('COPILOT_HOME', home / '.copilot')) / 'mcp-config.json',
         'gemini': (project if project else home) / '.gemini/settings.json',
+        'agy': project / '.agents/mcp_config.json' if project else home / '.gemini/config/mcp_config.json',
         'opencode': project / 'opencode.json' if project else Path(os.environ.get('XDG_CONFIG_HOME', home / '.config')) / 'opencode/opencode.json',
         'hermes': Path(os.environ.get('HERMES_HOME', home / '.hermes')) / 'config.yaml',
         'copilot': Path(os.environ.get('COPILOT_HOME', home / '.copilot')) / 'mcp-config.json',
@@ -73,8 +75,8 @@ def _location(tool: str, home: Path, project: Path | None) -> Path:
 def _installed(tool: str, home: Path) -> bool:
     if tool == 'copilot':
         return bool(shutil.which('copilot') or shutil.which('code') or (home / '.copilot').is_dir() or (home / '.vscode').is_dir())
-    binaries = {'claude-code': ('claude',), 'cursor': ('cursor', 'cursor-agent', 'agent'), 'vscode': ('code',), 'gemini': ('gemini',), 'codex': ('codex',), 'opencode': ('opencode',), 'hermes': ('hermes',)}
-    directories = {'claude-code': '.claude', 'cursor': '.cursor', 'vscode': '.vscode', 'gemini': '.gemini', 'codex': '.codex', 'opencode': '.config/opencode', 'hermes': '.hermes'}
+    binaries = {'claude-code': ('claude',), 'cursor': ('cursor', 'cursor-agent', 'agent'), 'vscode': ('code',), 'gemini': ('gemini',), 'agy': ('agy',), 'codex': ('codex',), 'opencode': ('opencode',), 'hermes': ('hermes',)}
+    directories = {'claude-code': '.claude', 'cursor': '.cursor', 'vscode': '.vscode', 'gemini': '.gemini', 'agy': '.gemini/config', 'codex': '.codex', 'opencode': '.config/opencode', 'hermes': '.hermes'}
     return any(shutil.which(b) for b in binaries[tool]) or (home / directories[tool]).is_dir()
 
 
@@ -203,7 +205,7 @@ def _diff(before: str, after: str) -> str:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--tools', default='all')
+    parser.add_argument('--tools', '--tool', default='all')
     destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument('--db', type=Path)
     destination.add_argument('--remote', metavar='URL')

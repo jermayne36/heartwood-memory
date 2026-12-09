@@ -11,10 +11,11 @@ heartwood connect --db /absolute/path/to/shared.sqlite --tenant my-project --wri
 ```
 
 `--tools all` is the default. Select tools with, for example,
-`--tools claude-code,codex,gemini`. Detection checks executables on `PATH` and
+`--tools claude-code,codex,gemini`, or `--tool agy` for Antigravity alone.
+Detection checks executables on `PATH` and
 standard installation directories. Missing tools are reported and skipped.
 `--project /absolute/path/to/project` selects project configs where supported;
-Hermes uses its user config. Without it, configs apply across projects.
+Hermes uses its user config. Without `--project`, configs apply across projects.
 
 Every server opens the same absolute SQLite file and tenant, with its own
 `agent:<tool>` writer identity. Recall returns `created_by`. This is attribution
@@ -65,6 +66,7 @@ support environment references or named forwarding, so all permit writes.
 | Cursor | `~/.cursor/mcp.json` | `.cursor/mcp.json` | `${env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://cursor.com/docs/context/mcp) |
 | VS Code/Copilot | `~/.copilot/mcp-config.json` (`COPILOT_HOME` respected) | `.vscode/mcp.json` (editor compatibility format) | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}`; project uses `${env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [Configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) |
 | Gemini CLI | `~/.gemini/settings.json` | `.gemini/settings.json` | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://geminicli.com/docs/tools/mcp-server/), [locations](https://geminicli.com/docs/get-started/configuration/) |
+| Antigravity (`agy`) | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://antigravity.google/docs/mcp/) |
 | opencode | `~/.config/opencode/opencode.json` (`XDG_CONFIG_HOME` respected) | `opencode.json` | `{env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://opencode.ai/docs/mcp-servers/), [locations](https://opencode.ai/docs/config/), [v1 schema](https://github.com/anomalyco/opencode/blob/v1.18.25/packages/web/src/content/docs/mcp-servers.mdx) |
 | Hermes | `~/.hermes/config.yaml` (`HERMES_HOME` respected) | same user config | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP reference](https://hermesagent.com/docs/reference/mcp-config-reference) |
 
