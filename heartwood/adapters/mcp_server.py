@@ -31,8 +31,10 @@ from __future__ import annotations
 import inspect
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from .. import __version__
@@ -127,14 +129,14 @@ def principal_from_env(tenant: str, environ: Mapping[str, str] | None = None) ->
     )
 
 
-def _bound_principal(db: Heartwood, principal: Principal | None) -> Principal:
-    bound = principal_from_env(db.tenant) if principal is None else principal_from(principal)
+def _bound_principal(tenant: str, principal: Principal | None) -> Principal:
+    bound = principal_from_env(tenant) if principal is None else principal_from(principal)
     # @fail-closed(mcp-principal-config): a principal for another tenant, or a
     # clearance the policy engine cannot rank, stops the server before it serves.
-    if bound.tenant != db.tenant:
-        hint = f" Set HEARTWOOD_TENANT={bound.tenant}." if normalize_tenant(db.tenant) == bound.tenant else ""
+    if bound.tenant != tenant:
+        hint = f" Set HEARTWOOD_TENANT={bound.tenant}." if normalize_tenant(tenant) == bound.tenant else ""
         raise ValueError(
-            f"MCP principal tenant {bound.tenant!r} does not match the store tenant {db.tenant!r}.{hint}"
+            f"MCP principal tenant {bound.tenant!r} does not match the store tenant {tenant!r}.{hint}"
         )
     if bound.clearance not in CLASSIFICATION_RANK:
         raise ValueError(
@@ -469,35 +471,94 @@ class MCPMemoryAPI:
         ).handle(cmd)
 
 
+def _configured_db_path() -> str | Path:
+    path = os.environ.get("HEARTWOOD_DB_PATH", ":memory:")
+    return path if path == ":memory:" else Path(path)
+
+
+def _configured_client(tenant: str, db_path: str | Path) -> Callable[[], Heartwood]:
+    anchor_path = os.environ.get("HEARTWOOD_ANCHOR_PATH")
+    anchor_root = os.environ.get("HEARTWOOD_ANCHOR_ROOT_FINGERPRINT", "")
+
+    def open_client() -> Heartwood:
+        return Heartwood(
+            path=db_path,
+            tenant=tenant,
+            anchor_sink=LocalFileAnchorSink(anchor_path) if anchor_path else None,
+            anchor_root_fingerprints=anchor_root,
+        )
+
+    return open_client
+
+
 def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None = None,
                  name: str = "heartwood", principal: Principal | None = None):
-    """Build the FastMCP server. Every tool call runs as one server-bound principal.
+    """Build a FastMCP server and return its client and backend to the embedding host.
 
-    `principal` lets an embedding host bind the identity in code; it must belong to
-    the store's tenant. When omitted, principal_from_env resolves it.
+    `principal` lets the host bind the identity in code; it must belong to the
+    store's tenant. When omitted, principal_from_env resolves it.
     """
-    try:
-        from mcp.server.fastmcp import FastMCP
-        from mcp.server.fastmcp.exceptions import ToolError
-    except Exception as e:  # pragma: no cover
-        raise RuntimeError('MCP SDK not installed. Run: python -m pip install -e ".[recall,mcp]"') from e
-
-    db_path_value = os.environ.get("HEARTWOOD_DB_PATH", ":memory:")
-    db_path = db_path_value if db_path_value == ":memory:" else Path(db_path_value)
-    anchor_path = os.environ.get("HEARTWOOD_ANCHOR_PATH")
-    db = db or Heartwood(
-        path=db_path,
-        tenant=os.environ.get("HEARTWOOD_TENANT", "tenant:default"),
-        anchor_sink=LocalFileAnchorSink(anchor_path) if anchor_path else None,
-        anchor_root_fingerprints=os.environ.get("HEARTWOOD_ANCHOR_ROOT_FINGERPRINT"),
-    )
-    principal = _bound_principal(db, principal)
+    tenant = db.tenant if db is not None else os.environ.get("HEARTWOOD_TENANT", "tenant:default")
+    principal = _bound_principal(tenant, principal)
+    if db is None:
+        db = _configured_client(tenant, _configured_db_path())()
     backend = backend or MemoryToolBackend(db, principal=principal)
     # @fail-closed(mcp-principal-memory-backend): a memory backend built for another
     # principal, or for none, would list and edit files past this server's principal.
     if backend.principal is None or principal_from(backend.principal) != principal:
         raise ValueError("MCP memory backend must be built with principal= the server's principal")
     api = MCPMemoryAPI(db, backend)
+    return _register_server(name, principal, lambda: api), db, backend
+
+
+def _build_stdio_server():
+    tenant = os.environ.get("HEARTWOOD_TENANT", "tenant:default")
+    principal = _bound_principal(tenant, None)
+    db_path = _configured_db_path()
+    open_client = _configured_client(tenant, db_path)
+    lock = Lock()
+    api: MCPMemoryAPI | None = None
+    failed = False
+
+    def get_api() -> MCPMemoryAPI:
+        nonlocal api, failed
+        with lock:
+            if api is None and not failed:
+                try:
+                    with ExitStack() as cleanup:
+                        db = open_client()
+                        cleanup.callback(db.close)
+                        backend = MemoryToolBackend(db, principal=principal)
+                        api = MCPMemoryAPI(db, backend)
+                        cleanup.pop_all()
+                except Exception as exc:
+                    failed = True
+                    print(f"[heartwood-mcp] initialization failed ({type(exc).__name__})", file=sys.stderr)
+            if api is None:
+                raise RuntimeError(
+                    "Heartwood initialization failed. Check the server's store and model configuration "
+                    "and restart the server."
+                )
+            return api
+
+    server = _register_server("heartwood", principal, get_api)
+    if isinstance(db_path, Path):
+        # Keep the configured SQLite file visible on launch for starter templates.
+        # Open the database and report any storage errors on the first tool call.
+        try:
+            db_path.touch(mode=0o644, exist_ok=False)
+        except OSError:
+            pass
+    return server
+
+
+def _register_server(name: str, principal: Principal, get_api: Callable[[], MCPMemoryAPI]):
+    try:
+        from mcp.server.fastmcp import FastMCP
+        from mcp.server.fastmcp.exceptions import ToolError
+    except Exception as e:  # pragma: no cover
+        raise RuntimeError('MCP SDK not installed. Run: python -m pip install -e ".[recall,mcp]"') from e
+
     declared_arguments: dict[str, frozenset[str]] = {}
 
     class PrincipalBoundFastMCP(FastMCP):
@@ -548,7 +609,7 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
                  supersedes: list[str] | str | None = None) -> dict:
         """Store a governed memory as this server's principal (provenance-signed, policy-tagged, audited). Returns its id.
         Heartwood does not detect that a memory replaces an older one. When it does, pass the older ids in supersedes: they are retired in the same step and default recall stops returning them. Only memories this server's principal can read and may retire (its own, or any with a reviewer or approver role) can be superseded."""
-        return api.remember(
+        return get_api().remember(
             content,
             subject=subject,
             created_by=principal.id,
@@ -565,7 +626,7 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     @_register_tool(mcp, allowed_tools, declared_arguments)
     def recall(cue: str, subject: str = "", k: int = 8) -> dict:
         """Policy-enforced hybrid recall as this server's principal. Restricted memories never leak; results carry provenance."""
-        return api.recall(
+        return get_api().recall(
             cue,
             principal_id=principal.id,
             tenant=principal.tenant,
@@ -579,12 +640,12 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     @_register_tool(mcp, allowed_tools, declared_arguments)
     def explain_recall(recall_id: str) -> dict:
         """Why was this recalled? Candidates considered, ranking signals, freshness."""
-        return api.explain_recall(recall_id, tenant=principal.tenant, principal_id=principal.id)
+        return get_api().explain_recall(recall_id, tenant=principal.tenant, principal_id=principal.id)
 
     @_register_tool(mcp, allowed_tools, declared_arguments)
     def forget(subject: str, mode: str = "hard", reason: str = "", legal_basis: str = "") -> dict:
         """GDPR Art.17 erasure: crypto-shred the subject key + purge derived artifacts. Audit retained."""
-        return api.forget(
+        return get_api().forget(
             subject,
             tenant=principal.tenant,
             mode=mode,
@@ -596,8 +657,9 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     @_register_tool(mcp, allowed_tools, declared_arguments)
     def evaluate_egress(request: dict, provider_registry: dict | None = None) -> dict:
         """Evaluate whether source spans may leave the deployment boundary before model use. Cited memories resolve only if this server's principal can read them."""
-        return api.evaluate_egress(
-            own_actor("evaluate_egress", "request", request),
+        request = own_actor("evaluate_egress", "request", request)
+        return get_api().evaluate_egress(
+            request,
             provider_registry,
             tenant=principal.tenant,
             principal=principal,
@@ -607,8 +669,9 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     def assess_faithfulness(candidate: dict, support_threshold: float = 0.72,
                             review_threshold: float = 0.45) -> dict:
         """Evaluate generated-memory claims against cited source spans this server's principal can read."""
-        return api.assess_faithfulness(
-            own_actor("assess_faithfulness", "candidate", candidate),
+        candidate = own_actor("assess_faithfulness", "candidate", candidate)
+        return get_api().assess_faithfulness(
+            candidate,
             support_threshold=support_threshold,
             review_threshold=review_threshold,
             tenant=principal.tenant,
@@ -622,7 +685,7 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
                view_range: list[int] | None = None) -> str:
         """Anthropic memory-tool-compatible ops over the /memories files this server's principal can read, backed by governed Heartwood memories.
         commands: view | create | str_replace | insert | delete | rename."""
-        return api.memory(
+        return get_api().memory(
             command,
             path=path,
             file_text=file_text,
@@ -640,14 +703,13 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     @_register_tool(mcp, allowed_tools, declared_arguments)
     def health() -> dict:
         """Readiness, warmed tenants, model names, and key-custody mode."""
-        return api.health()
+        return get_api().health()
 
-    return mcp, db, backend
+    return mcp
 
 
 def main():  # pragma: no cover
-    mcp, _db, _backend = build_server()
-    mcp.run()
+    _build_stdio_server().run()
 
 
 if __name__ == "__main__":  # pragma: no cover
