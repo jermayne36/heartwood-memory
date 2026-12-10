@@ -9,7 +9,7 @@ component varies.
 
 Prerequisites: a compatible Copilot client, Python 3.11 or newer, and
 [`uv`](https://docs.astral.sh/uv/getting-started/installation/) with `uvx` on the
-client's executable search path. The first launch downloads Heartwood 0.2.11
+client's executable search path. The first launch downloads Heartwood 0.2.12
 from PyPI and its dependencies. Heartwood may also download its pinned retrieval
 models; keep the same model environment when importing and recalling a store.
 No hosted Heartwood account or API key is needed.
@@ -74,7 +74,7 @@ with an **absolute** path to `~/.heartwood/agent-plugin/heartwood.db`. This is a
 use a new evaluation store, never an existing customer database.
 
 ```bash
-uvx --from heartwood-memory==0.2.11 python - /absolute/home/.heartwood/agent-plugin/heartwood.db <<'PY'
+uvx --from heartwood-memory==0.2.12 python - /absolute/home/.heartwood/agent-plugin/heartwood.db <<'PY'
 import sys
 from pathlib import Path
 from heartwood import Heartwood
@@ -117,7 +117,7 @@ rollout process:
   "allowedMcpServers": [
     {
       "serverCommand": [
-        "uvx", "--from", "heartwood-memory==0.2.11", "python", "-c",
+        "uvx", "--from", "heartwood-memory==0.2.12", "python", "-c",
         "from pathlib import Path; import os; from heartwood.adapters.mcp_server import main; p=Path.home()/'.heartwood'/'agent-plugin'; p.mkdir(parents=True, exist_ok=True); os.chdir(p); main()"
       ]
     }
