@@ -10,8 +10,8 @@ Heartwood Memory targets local development on:
 ## Runtime Baseline
 
 - Python 3.11+
-- SQLite local mode by default
-- Postgres optional, tested with PostgreSQL 16 through the local suite and manual verification workflow
+- SQLite is Heartwood's storage backend
+- Postgres is a migration source only; see the [Postgres projection path](migration/postgres-sqlite-migration-guide.md#postgres-projection-path)
 
 ## Local Verification
 
