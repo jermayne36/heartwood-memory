@@ -7,11 +7,13 @@ import faulthandler
 import gc
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -71,9 +74,14 @@ _MALLOC_TRIM_LOOKED_UP = False
 # R1: connection-level hardening
 _DEFAULT_CONNECTION_TIMEOUT_S = 30.0
 _DEFAULT_TLS_HANDSHAKE_TIMEOUT_S = 5.0
+_DEFAULT_REQUEST_LINE_TIMEOUT_S = 5.0
 _DEFAULT_MAX_REQUEST_BODY_BYTES = 256 * 1024  # 256 KB
 _DEFAULT_MAX_CONCURRENT_HANDLERS = 4
 _DEFAULT_RESERVED_LOOPBACK_HANDLERS = 2
+_DEFAULT_REFUSED_LOG_INTERVAL_S = 10.0
+_MIN_LISTEN_BACKLOG = 128
+_MAX_LISTEN_BACKLOG = 65535
+_LISTEN_BACKLOG_MULTIPLIER = 4
 
 # R2: listener-progress watchdog
 _DEFAULT_LISTENER_PROBE_INTERVAL_S = 30.0
@@ -963,21 +971,60 @@ class RecallEngine:
             self.clients.clear()
 
 
+def _listen_backlog_for_workers(max_workers: int) -> int:
+    # Size the TCP accept queue well above the worker cap so bursts reach Python's
+    # handler limit instead of resetting in the kernel, clamped to avoid listen() overflow.
+    return min(
+        _MAX_LISTEN_BACKLOG,
+        max(_MIN_LISTEN_BACKLOG, max(1, max_workers) * _LISTEN_BACKLOG_MULTIPLIER),
+    )
+
+
+class _DeadlineSocketIO(io.RawIOBase):
+    """Raw socket reader that enforces an optional monotonic wall-clock deadline."""
+
+    def __init__(self, conn: socket.socket) -> None:
+        self._conn = conn
+        self._raw = conn.makefile("rb", 0)
+        self._deadline: float | None = None
+
+    def set_deadline(self, deadline: float | None) -> None:
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int | None:
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out waiting for request headers")
+            self._conn.settimeout(remaining)
+        return self._raw.readinto(b)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
 class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     """Bounded threading HTTP server for the recall gateway (R1 hardening).
 
     Accepts each new connection on the listener thread independently of worker
     threads, so a stalled handler cannot block the accept loop and starve
-    subsequent clients (including Fly's TCP health check).
+    subsequent clients (including health probes).
 
     The worker-thread count is bounded by a semaphore.  Connections that arrive
-    when all slots are occupied are closed immediately at the TCP layer rather
-    than queuing indefinitely—this makes the backlog-full condition visible as a
-    connection reset rather than an invisible hang.
+    when all slots are occupied are closed immediately at the TCP layer, counted
+    in ``refused_total``, and logged at a bounded rate rather than queuing
+    indefinitely or dropping silently.
     """
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = _MIN_LISTEN_BACKLOG
 
     def __init__(
         self,
@@ -985,15 +1032,31 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         RequestHandlerClass: type,
         *,
         max_workers: int,
+        refused_log_interval_s: float = _DEFAULT_REFUSED_LOG_INTERVAL_S,
     ) -> None:
-        super().__init__(server_address, RequestHandlerClass)
         self._max_workers = max(1, max_workers)
+        # @fail-closed(r1-listen-backlog-derived): apply derived backlog before listen() so bursts reach Python's worker cap instead of resetting in the kernel.
+        self.request_queue_size = _listen_backlog_for_workers(self._max_workers)
         self._worker_sem = threading.BoundedSemaphore(self._max_workers)
         self._probe_sem = threading.BoundedSemaphore(_DEFAULT_RESERVED_LOOPBACK_HANDLERS)
         self._active_handler_count = 0
         self._active_general_handler_count = 0
         self._completed_general_handler_count = 0
+        self._refused_total = 0
+        self._refused_since_log = 0
+        self._last_refused_log_monotonic: float | None = None
+        self._refused_log_interval_s = max(0.0, float(refused_log_interval_s))
         self._active_handler_lock = threading.Lock()
+        super().__init__(server_address, RequestHandlerClass)
+
+    @property
+    def max_workers(self) -> int:
+        return self._max_workers
+
+    @property
+    def refused_total(self) -> int:
+        with self._active_handler_lock:
+            return self._refused_total
 
     @property
     def active_handler_count(self) -> int:
@@ -1010,6 +1073,34 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
                 self._completed_general_handler_count,
             )
 
+    def _record_capacity_refusal(self) -> None:
+        # @fail-closed(r1-capacity-refusal-logged)
+        now = time.monotonic()
+        should_log = False
+        since_last = 0
+        with self._active_handler_lock:
+            self._refused_total += 1
+            self._refused_since_log += 1
+            total = self._refused_total
+            active = self._active_general_handler_count
+            capacity = self._max_workers
+            if (
+                self._last_refused_log_monotonic is None
+                or now - self._last_refused_log_monotonic >= self._refused_log_interval_s
+            ):
+                since_last = self._refused_since_log
+                self._refused_since_log = 0
+                self._last_refused_log_monotonic = now
+                should_log = True
+        if should_log:
+            print(
+                f"{_watchdog_log_timestamp()} hw-recall connection refused"
+                f" category=capacity active={active}/{capacity}"
+                f" refused={since_last} refused_total={total}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     def process_request(self, request: object, client_address: object) -> None:
         # @fail-closed(r1-threading-unblocks-health)
         worker_sem = self._worker_sem
@@ -1021,15 +1112,41 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
                 worker_sem = self._probe_sem
                 general_worker = False
             else:
+                self._record_capacity_refusal()
                 self.shutdown_request(request)
                 return
+        with self._active_handler_lock:
+            self._active_handler_count += 1
+            if general_worker:
+                self._active_general_handler_count += 1
         t = threading.Thread(
             target=self._dispatch_request,
             args=(request, client_address, worker_sem, general_worker),
             daemon=True,
             name="hw-recall-handler",
         )
-        t.start()
+        try:
+            t.start()
+        except Exception:
+            # @fail-closed(r1-thread-start-sanitized)
+            with self._active_handler_lock:
+                self._active_handler_count -= 1
+                if general_worker:
+                    self._active_general_handler_count -= 1
+            try:
+                self.shutdown_request(request)
+            finally:
+                worker_sem.release()
+            self._log_connection_closed("thread_start")
+            return
+
+    def _log_connection_closed(self, category: str) -> None:
+        print(
+            f"{_watchdog_log_timestamp()} hw-recall connection closed"
+            f" category={category}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _dispatch_request(
         self,
@@ -1038,10 +1155,6 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         worker_sem: threading.BoundedSemaphore,
         general_worker: bool,
     ) -> None:
-        with self._active_handler_lock:
-            self._active_handler_count += 1
-            if general_worker:
-                self._active_general_handler_count += 1
         try:
             self.finish_request(request, client_address)
         except Exception:
@@ -1065,12 +1178,7 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
                 category = "timeout"
             else:
                 category = "disconnect"
-            print(
-                f"{_watchdog_log_timestamp()} hw-recall connection closed"
-                f" category={category}",
-                file=sys.stderr,
-                flush=True,
-            )
+            self._log_connection_closed(category)
             return
         super().handle_error(request, client_address)
 
@@ -1089,12 +1197,14 @@ def build_handler(
     rate_limiter = RecallRateLimiter()
     conn_timeout = _connection_timeout_s()
     tls_handshake_timeout = _tls_handshake_timeout_s()
+    request_line_timeout = min(_request_line_timeout_s(), conn_timeout)
     max_body = _max_request_body_bytes()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "HeartwoodRecall/0.1"
-        # R1: after an explicit bounded TLS handshake on the worker, this
-        # timeout covers header and body reads.
+        # R1: after an explicit bounded TLS handshake on the worker and a short
+        # wall-clock deadline covering the request line and headers, this
+        # per-read socket timeout applies to request body reads.
         timeout = conn_timeout
 
         def setup(self) -> None:
@@ -1103,6 +1213,51 @@ def build_handler(
                 self.request.settimeout(tls_handshake_timeout)
                 self.request.do_handshake()
             super().setup()
+            old_rfile = self.rfile
+            self._deadline_raw = _DeadlineSocketIO(self.connection)
+            bufsize = self.rbufsize if self.rbufsize > 0 else io.DEFAULT_BUFFER_SIZE
+            self.rfile = io.BufferedReader(self._deadline_raw, buffer_size=bufsize)
+            old_rfile.close()
+
+        def handle_one_request(self) -> None:
+            # @fail-closed(r1-request-line-deadline)
+            self._deadline_raw.set_deadline(time.monotonic() + request_line_timeout)
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if not self.parse_request():
+                    return
+            except TimeoutError:
+                self.close_connection = True
+                raise
+            finally:
+                self._deadline_raw.set_deadline(None)
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
+            try:
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        f"Unsupported method ({self.command!r})",
+                    )
+                    return
+                getattr(self, mname)()
+                self.wfile.flush()
+            except TimeoutError as exc:
+                self.log_error("Request timed out: %r", exc)
+                self.close_connection = True
+                return
 
         def log_message(self, format: str, *args):  # noqa: A002
             # Suppress the default Common Log Format line (contains raw path).
@@ -1134,7 +1289,14 @@ def build_handler(
                     if self._authorized() is False:  # None (no-auth) and credential both serve
                         status = 401
                         return
-                    self._json(engine.metrics())
+                    payload = engine.metrics()
+                    if hasattr(self.server, "refused_total"):
+                        refused_total = int(self.server.refused_total)
+                        payload["refused_total"] = refused_total
+                        payload["refused_at_capacity_total"] = refused_total
+                    if hasattr(self.server, "max_workers"):
+                        payload["max_concurrent_handlers"] = int(self.server.max_workers)
+                    self._json(payload)
                     return
                 match = re.fullmatch(r"/recall/(recall_[a-z0-9]+)/receipt", self.path)
                 if match is not None:
@@ -1994,6 +2156,14 @@ def _tls_handshake_timeout_s() -> float:
     )
 
 
+def _request_line_timeout_s() -> float:
+    # @fail-closed(r1-request-line-positive-timeout)
+    return _positive_float_env(
+        "HEARTWOOD_RECALL_REQUEST_LINE_TIMEOUT_S",
+        _DEFAULT_REQUEST_LINE_TIMEOUT_S,
+    )
+
+
 def _max_request_body_bytes() -> int:
     return _positive_int_env("HEARTWOOD_RECALL_MAX_BODY_BYTES", _DEFAULT_MAX_REQUEST_BODY_BYTES)
 
@@ -2247,12 +2417,18 @@ def _start_listener_watchdog(
                     completed_general_handlers = completed
                 if not pool_stalled:
                     probe_ok_count += 1
-                # R3 listener heartbeat: log periodically so Fly logs show liveness.
+                # R3 listener heartbeat: log periodically so logs show liveness.
                 if not pool_stalled and probe_ok_count % 4 == 0:
                     ts = _watchdog_log_timestamp()
+                    refused_field = (
+                        f" refused_total={server.refused_total}"
+                        if server is not None and hasattr(server, "refused_total")
+                        else ""
+                    )
                     print(
                         f"{ts} hw-recall listener heartbeat ok"
-                        f" interval={interval_s:.0f}s probes_ok={probe_ok_count}",
+                        f" interval={interval_s:.0f}s probes_ok={probe_ok_count}"
+                        f"{refused_field}",
                         file=sys.stderr,
                         flush=True,
                     )
