@@ -309,6 +309,8 @@ class MCPMemoryAPI:
         source_id_values = tuple(str(item) for item in list_value(source_ids))
         if not source_id_values and source_uri:
             source_id_values = (source_uri,)
+        if isinstance(valid_until, str) and not valid_until.strip():
+            valid_until = None
         mem_id = client.remember(
             content,
             subject=subject,
@@ -385,6 +387,8 @@ class MCPMemoryAPI:
                     "source_ids": r["source_ids"],
                     "source_uri": r["source_uri"],
                     "created_by": r["created_by"],
+                    "created_at": r["created_at"],
+                    "valid_until": r["valid_until"],
                     "content_hash": r["content_hash"],
                     "producer_sig": r["producer_sig"],
                     "producer_key_fingerprint": r["producer_key_fingerprint"],
