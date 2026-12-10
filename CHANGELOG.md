@@ -2,6 +2,11 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
+## [Unreleased]
+
+### Changed
+- Recall hits now include `created_at` (ISO-8601 UTC) and `valid_until` (`null` when unset), `remember()` validates and normalizes `valid_from` and `valid_until` to ISO-8601 UTC (raising `ValueError` on unparseable values while allowing unset windows for every kind), and the MCP `remember` tool accepts an optional `valid_until`.
+
 ## [0.2.13] - 2026-12-10
 
 ### Fixed

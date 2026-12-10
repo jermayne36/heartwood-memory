@@ -30,7 +30,7 @@ from .key_lifecycle import (
     rotate_tenant_root,
 )
 from .key_custody import is_wrapped_key
-from .metadata import normalize_substrate_metadata
+from .metadata import normalize_metadata_instant, normalize_substrate_metadata
 from .policy import Principal, PolicyEnforcer
 from .provenance import Signer, chain, verify_meta
 from .receipts import (
@@ -401,6 +401,8 @@ class Heartwood:
                 )
         if principal is not None and principal.id != created_by:
             raise ValueError("created_by must equal principal.id when principal is given")
+        valid_from = normalize_metadata_instant(valid_from, field="valid_from")
+        valid_until = normalize_metadata_instant(valid_until, field="valid_until")
         # Resolved before anything is signed, keyed or stored, so a refused
         # supersede leaves no trace.
         superseded = self._superseded_targets(
@@ -1005,6 +1007,12 @@ class Heartwood:
                 "epistemic": meta["epistemic"], "confidence": meta["confidence"],
                 "content_hash": meta["content_hash"],
                 "created_by": meta["created_by"],
+                "created_at": (
+                    created_at_dt.astimezone(timezone.utc).isoformat()
+                    if (created_at_dt := parse_dt(meta.get("created_at"))) is not None
+                    else None
+                ),
+                "valid_until": meta.get("valid_until"),
                 "source_uri": meta.get("source", {}).get("uri"),
                 "producer_sig": meta["producer_sig"],
                 "producer_key_fingerprint": _producer_key_fingerprint(
