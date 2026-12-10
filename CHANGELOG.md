@@ -2,7 +2,7 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
-## [Unreleased]
+## [0.2.13] - 2026-12-10
 
 ### Fixed
 - `BoundedThreadingHTTPServer` now derives its TCP listen backlog (`request_queue_size`) from `max_workers` (`min(65535, max(128, max_workers * 4))`) before calling `listen()`, preventing kernel accept-queue resets under concurrent connection bursts when the inherited default of `5` overflowed and clamping huge worker settings to avoid `listen()` overflow.
