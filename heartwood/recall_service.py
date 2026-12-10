@@ -80,6 +80,7 @@ _DEFAULT_MAX_CONCURRENT_HANDLERS = 4
 _DEFAULT_RESERVED_LOOPBACK_HANDLERS = 2
 _DEFAULT_REFUSED_LOG_INTERVAL_S = 10.0
 _MIN_LISTEN_BACKLOG = 128
+_MAX_LISTEN_BACKLOG = 65535
 _LISTEN_BACKLOG_MULTIPLIER = 4
 
 # R2: listener-progress watchdog
@@ -971,8 +972,12 @@ class RecallEngine:
 
 
 def _listen_backlog_for_workers(max_workers: int) -> int:
-    # Size the TCP accept queue well above the worker cap so bursts reach Python's handler limit instead of resetting in the kernel.
-    return max(_MIN_LISTEN_BACKLOG, max(1, max_workers) * _LISTEN_BACKLOG_MULTIPLIER)
+    # Size the TCP accept queue well above the worker cap so bursts reach Python's
+    # handler limit instead of resetting in the kernel, clamped to avoid listen() overflow.
+    return min(
+        _MAX_LISTEN_BACKLOG,
+        max(_MIN_LISTEN_BACKLOG, max(1, max_workers) * _LISTEN_BACKLOG_MULTIPLIER),
+    )
 
 
 class _DeadlineSocketIO(io.RawIOBase):
@@ -993,7 +998,7 @@ class _DeadlineSocketIO(io.RawIOBase):
         if self._deadline is not None:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("timed out waiting for request line")
+                raise TimeoutError("timed out waiting for request headers")
             self._conn.settimeout(remaining)
         return self._raw.readinto(b)
 
@@ -1123,13 +1128,25 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         try:
             t.start()
         except Exception:
+            # @fail-closed(r1-thread-start-sanitized)
             with self._active_handler_lock:
                 self._active_handler_count -= 1
                 if general_worker:
                     self._active_general_handler_count -= 1
-            self.shutdown_request(request)
-            worker_sem.release()
-            raise
+            try:
+                self.shutdown_request(request)
+            finally:
+                worker_sem.release()
+            self._log_connection_closed("thread_start")
+            return
+
+    def _log_connection_closed(self, category: str) -> None:
+        print(
+            f"{_watchdog_log_timestamp()} hw-recall connection closed"
+            f" category={category}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _dispatch_request(
         self,
@@ -1161,12 +1178,7 @@ class BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
                 category = "timeout"
             else:
                 category = "disconnect"
-            print(
-                f"{_watchdog_log_timestamp()} hw-recall connection closed"
-                f" category={category}",
-                file=sys.stderr,
-                flush=True,
-            )
+            self._log_connection_closed(category)
             return
         super().handle_error(request, client_address)
 
@@ -1191,7 +1203,8 @@ def build_handler(
     class Handler(BaseHTTPRequestHandler):
         server_version = "HeartwoodRecall/0.1"
         # R1: after an explicit bounded TLS handshake on the worker and a short
-        # first-request-line deadline, this timeout covers header and body reads.
+        # wall-clock deadline covering the request line and headers, this
+        # per-read socket timeout applies to request body reads.
         timeout = conn_timeout
 
         def setup(self) -> None:
@@ -1211,16 +1224,6 @@ def build_handler(
             self._deadline_raw.set_deadline(time.monotonic() + request_line_timeout)
             try:
                 self.raw_requestline = self.rfile.readline(65537)
-            except TimeoutError:
-                self.close_connection = True
-                raise
-            finally:
-                self._deadline_raw.set_deadline(None)
-                try:
-                    self.connection.settimeout(self.timeout)
-                except OSError:
-                    pass
-            try:
                 if len(self.raw_requestline) > 65536:
                     self.requestline = ""
                     self.request_version = ""
@@ -1232,6 +1235,16 @@ def build_handler(
                     return
                 if not self.parse_request():
                     return
+            except TimeoutError:
+                self.close_connection = True
+                raise
+            finally:
+                self._deadline_raw.set_deadline(None)
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
+            try:
                 mname = "do_" + self.command
                 if not hasattr(self, mname):
                     self.send_error(

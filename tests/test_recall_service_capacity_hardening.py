@@ -1,8 +1,9 @@
-"""Regression tests for HTTP listen backlog, capacity refusal accounting, and request-line timeout."""
+"""Regression tests for HTTP listen backlog, capacity refusal accounting, and request-head timeout."""
 from __future__ import annotations
 
 import ipaddress
 import json
+import select
 import socket
 import ssl
 import threading
@@ -102,6 +103,35 @@ def test_listen_backlog_derived_from_max_workers_before_listen(tmp_path):
             finally:
                 srv.server_close()
         assert recorded_backlogs == [128, 128, 256]
+    finally:
+        engine.close()
+
+
+def test_listen_backlog_clamped_to_65535_prevents_overflow(tmp_path):
+    """@positive-control(r1-listen-backlog-derived)
+    Huge max_workers values must clamp request_queue_size to 65535 so
+    socket.listen() never raises OverflowError at startup.
+    """
+    assert recall_service._listen_backlog_for_workers(16383) == 65532
+    assert recall_service._listen_backlog_for_workers(16384) == 65535
+    assert recall_service._listen_backlog_for_workers(2**29) == 65535
+    assert recall_service._listen_backlog_for_workers(2**31) == 65535
+
+    engine = RecallEngine(
+        db_path=tmp_path / "heartwood.db",
+        default_tenant="tenant:test",
+        dev_models=True,
+    )
+    try:
+        srv = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            build_handler(engine),
+            max_workers=2**29,
+        )
+        try:
+            assert srv.request_queue_size == 65535
+        finally:
+            srv.server_close()
     finally:
         engine.close()
 
@@ -434,9 +464,10 @@ def test_idle_connection_closed_after_request_line_timeout_and_frees_slot(
 ):
     """@positive-control(r1-request-line-deadline)
     An idle socket that sends no request line must be closed after the short
-    request-line limit (well before the whole-connection timeout) and free its
-    handler slot; slow-drip partial lines must also time out, while slow headers
-    or bodies after the request line keep the whole-connection limit.
+    request deadline (well before the per-read connection timeout) and free its
+    handler slot; slow-drip partial request lines and slow-drip headers must
+    also time out, while a slow body after timely headers keeps the per-read
+    connection timeout and still gets 200.
     """
     monkeypatch.setenv("HEARTWOOD_RECALL_REQUEST_LINE_TIMEOUT_S", "0.25")
     monkeypatch.setenv("HEARTWOOD_RECALL_CONNECTION_TIMEOUT_S", "10.0")
@@ -523,28 +554,306 @@ def test_idle_connection_closed_after_request_line_timeout_and_frees_slot(
             time.sleep(0.01)
         assert server.active_handler_count == 0
 
-        # 3. Once the request line arrives in time, headers and body still use the
-        #    whole-connection timeout (10s), not the 0.25s request-line limit.
+        # 3. Headers dripping past the request deadline after a timely request
+        #    line must close the connection and free its handler slot.
+        capsys.readouterr()
+        slow_hdr_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            slow_hdr_sock.settimeout(2.0)
+            slow_hdr_sock.sendall(b"POST /recall HTTP/1.1\r\nX-Slow: ")
+            hdr_closed = False
+            hdr_started = time.monotonic()
+            while time.monotonic() - hdr_started < 1.5:
+                rlist, _, _ = select.select([slow_hdr_sock], [], [], 0.08)
+                if rlist:
+                    try:
+                        hdr_closed = slow_hdr_sock.recv(1) == b""
+                    except (ConnectionError, OSError):
+                        hdr_closed = True
+                    if hdr_closed:
+                        break
+                try:
+                    slow_hdr_sock.sendall(b"a")
+                except (BrokenPipeError, ConnectionError, OSError):
+                    hdr_closed = True
+                    break
+            if not hdr_closed:
+                try:
+                    hdr_closed = slow_hdr_sock.recv(1) == b""
+                except TimeoutError:
+                    hdr_closed = False
+                except (ConnectionError, OSError):
+                    hdr_closed = True
+            assert hdr_closed, "slow-drip headers bypassed request deadline"
+        finally:
+            slow_hdr_sock.close()
+
+        slot_deadline = time.monotonic() + 2.0
+        while server.active_handler_count > 0 and time.monotonic() < slot_deadline:
+            time.sleep(0.01)
+        assert server.active_handler_count == 0, (
+            "timed-out slow-header connection did not free its slot"
+        )
+
+        hdr_stderr = capsys.readouterr().err
+        assert "hw-recall connection closed category=timeout" in hdr_stderr
+        assert "Traceback" not in hdr_stderr
+        assert "127.0.0.1" not in hdr_stderr
+
+        # 4. Once the request line and headers arrive in time, a slow body still
+        #    uses the per-read connection timeout (10s), not the 0.25s head limit.
         slow_body_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         try:
             slow_body_sock.settimeout(5.0)
-            slow_body_sock.sendall(b"POST /recall HTTP/1.1\r\n")
-            time.sleep(0.45)
-            payload = json.dumps({"query": "after-line", "tenant": "tenant:test"}).encode("utf-8")
+            payload = json.dumps({"query": "after-headers", "tenant": "tenant:test"}).encode("utf-8")
             slow_body_sock.sendall(
                 (
+                    f"POST /recall HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{port}\r\n"
                     "Content-Type: application/json\r\n"
                     f"Content-Length: {len(payload)}\r\n"
                     "Connection: close\r\n\r\n"
                 ).encode("ascii")
-                + payload
             )
+            time.sleep(0.45)
+            midpoint = len(payload) // 2
+            slow_body_sock.sendall(payload[:midpoint])
+            time.sleep(0.15)
+            slow_body_sock.sendall(payload[midpoint:])
             status, body = _read_http_status_and_body(slow_body_sock)
-            assert status == 200, f"slow headers/body after request line failed: {status} {body!r}"
+            assert status == 200, f"slow body after timely headers failed: {status} {body!r}"
         finally:
             slow_body_sock.close()
     finally:
+        server.shutdown()
+        server.server_close()
+        engine.close()
+
+
+def test_slow_headers_do_not_starve_real_caller_past_deadline(
+    tmp_path, monkeypatch, capsys
+):
+    """@positive-control(r1-request-line-deadline)
+    Two slow-header callers against 2 handlers must be closed once the request
+    deadline passes so a real caller is served without waiting for the
+    per-read connection timeout.
+    """
+    monkeypatch.setenv("HEARTWOOD_RECALL_REQUEST_LINE_TIMEOUT_S", "0.3")
+    monkeypatch.setenv("HEARTWOOD_RECALL_CONNECTION_TIMEOUT_S", "5.0")
+    monkeypatch.setattr(recall_service, "_is_loopback_address", lambda _host: False)
+
+    engine = RecallEngine(
+        db_path=tmp_path / "heartwood.db",
+        default_tenant="tenant:test",
+        dev_models=True,
+    )
+    server = BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        build_handler(engine),
+        max_workers=2,
+    )
+    port = server.server_port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    stop_drip = threading.Event()
+    both_connected = threading.Barrier(2)
+    head_sent_count = 0
+    closed_count = 0
+    state_lock = threading.Lock()
+
+    def slow_header_caller() -> None:
+        nonlocal head_sent_count, closed_count
+        sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        closed = False
+        try:
+            sock.settimeout(2.0)
+            both_connected.wait(timeout=2.0)
+            sock.sendall(b"GET /health HTTP/1.1\r\nX-Slow: ")
+            with state_lock:
+                head_sent_count += 1
+            drip_until = time.monotonic() + 3.0
+            while not stop_drip.is_set() and time.monotonic() < drip_until:
+                rlist, _, _ = select.select([sock], [], [], 0.1)
+                if rlist:
+                    try:
+                        data = sock.recv(1)
+                    except (ConnectionError, OSError):
+                        closed = True
+                        break
+                    if data == b"":
+                        closed = True
+                        break
+                try:
+                    sock.sendall(b"a")
+                except (BrokenPipeError, ConnectionError, OSError):
+                    closed = True
+                    break
+        finally:
+            if closed:
+                with state_lock:
+                    closed_count += 1
+            sock.close()
+
+    capsys.readouterr()
+    threads = [
+        threading.Thread(target=slow_header_caller, daemon=True) for _ in range(2)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+
+        occupy_deadline = time.monotonic() + 2.0
+        while time.monotonic() < occupy_deadline:
+            with state_lock:
+                sent = head_sent_count
+            active, cap, _ = server.general_worker_snapshot
+            if sent == 2 and active == 2 and cap == 2:
+                break
+            time.sleep(0.01)
+        assert server.general_worker_snapshot[:2] == (2, 2), (
+            f"expected 2 slow-header callers occupying 2 handlers, got {server.general_worker_snapshot}"
+        )
+
+        started_wait = time.monotonic()
+        time.sleep(0.35)
+        served_status: int | None = None
+        served_payload: dict[str, object] | None = None
+        last_error: str | None = None
+        serve_deadline = started_wait + 1.5
+        while time.monotonic() < serve_deadline:
+            try:
+                with request.urlopen(
+                    f"http://127.0.0.1:{port}/health", timeout=1.0
+                ) as resp:
+                    served_status = resp.status
+                    served_payload = json.loads(resp.read().decode("utf-8"))
+                    break
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                time.sleep(0.05)
+
+        assert served_status == 200, (
+            f"real caller was starved past slow-header deadline "
+            f"(last_error={last_error}, general={server.general_worker_snapshot}, "
+            f"refused_total={server.refused_total})"
+        )
+        assert served_payload is not None and served_payload.get("ok") is True
+
+        for thread in threads:
+            thread.join(timeout=1.0)
+        assert closed_count == 2, f"expected both slow-header sockets closed, got {closed_count}"
+
+        stderr = capsys.readouterr().err
+        assert stderr.count("hw-recall connection closed category=timeout") >= 2
+        assert "Traceback" not in stderr
+        assert "127.0.0.1" not in stderr
+    finally:
+        stop_drip.set()
+        for thread in threads:
+            thread.join(timeout=2.0)
+        server.shutdown()
+        server.server_close()
+        engine.close()
+
+
+def test_thread_start_failure_logs_peer_free_and_rolls_back_accounting(
+    tmp_path, monkeypatch, capsys
+):
+    """@positive-control(r1-thread-start-sanitized)
+    A Thread.start() failure in process_request() must roll back worker
+    accounting, release the semaphore, close the socket, and log a peer-free
+    category= line instead of leaking the peer address via socketserver's
+    default handle_error.
+    """
+    engine = RecallEngine(
+        db_path=tmp_path / "heartwood.db",
+        default_tenant="tenant:test",
+        dev_models=True,
+    )
+    server = BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        build_handler(engine),
+        max_workers=2,
+    )
+    port = server.server_port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    real_start = threading.Thread.start
+    fail_handler_starts = True
+
+    def flaky_start(self: threading.Thread) -> None:
+        if fail_handler_starts and self.name == "hw-recall-handler":
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    class DummySocket:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def shutdown(self, how: int) -> None:
+            return
+
+        def close(self) -> None:
+            self.closed = True
+
+    try:
+        monkeypatch.setattr(threading.Thread, "start", flaky_start)
+        capsys.readouterr()
+
+        live_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            live_sock.settimeout(2.0)
+            try:
+                closed = live_sock.recv(1) == b""
+            except (ConnectionError, OSError):
+                closed = True
+            assert closed, "socket was not closed after Thread.start() failure"
+        finally:
+            live_sock.close()
+
+        deadline = time.monotonic() + 2.0
+        live_stderr = ""
+        while time.monotonic() < deadline:
+            live_stderr += capsys.readouterr().err
+            if "hw-recall connection closed category=thread_start" in live_stderr:
+                break
+            if "Exception occurred during processing of request" in live_stderr:
+                break
+            time.sleep(0.02)
+
+        assert "hw-recall connection closed category=thread_start" in live_stderr, (
+            f"expected peer-free category=thread_start log, got: {live_stderr!r}"
+        )
+        assert "Exception occurred during processing of request" not in live_stderr
+        assert "Traceback" not in live_stderr
+        assert "127.0.0.1" not in live_stderr
+        assert server.active_handler_count == 0
+        assert server.general_worker_snapshot == (0, 2, 0)
+
+        peer_ip = "203.0.113.99"
+        dummy = DummySocket()
+        server.process_request(dummy, (peer_ip, 51234))
+        assert dummy.closed is True
+        direct_stderr = capsys.readouterr().err
+        assert "hw-recall connection closed category=thread_start" in direct_stderr
+        assert "Traceback" not in direct_stderr
+        assert peer_ip not in direct_stderr
+        assert server.active_handler_count == 0
+        assert server.general_worker_snapshot == (0, 2, 0)
+
+        assert server._worker_sem.acquire(blocking=False)
+        assert server._worker_sem.acquire(blocking=False)
+        server._worker_sem.release()
+        server._worker_sem.release()
+
+        fail_handler_starts = False
+        for _ in range(2):
+            with request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+                assert resp.status == 200
+                assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+        assert server.general_worker_snapshot == (0, 2, 2)
+    finally:
+        fail_handler_starts = False
         server.shutdown()
         server.server_close()
         engine.close()
