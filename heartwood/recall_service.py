@@ -779,7 +779,18 @@ class RecallEngine:
             db_dimensions = self._db_embedding_dimensions()
             embedder_dev = _is_dev_model(self.embedder_name)
             reranker_dev = _is_dev_model(self.reranker_name)
-            db_dimension_match = len(db_dimensions) == 1 and db_dimensions[0] == embedder_dimension
+            # @fail-closed(recall-readiness-dimension-mismatch): an empty store
+            # (zero indexed memories) is ready to serve; any stored dimension
+            # that differs from the embedder, multiple dimensions, or indexed
+            # rows without a positive embedding dimension still fail closed.
+            if not db_dimensions:
+                db_dimension_match = (
+                    embedder_dimension > 0 and not self._has_indexed_memories()
+                )
+            else:
+                db_dimension_match = (
+                    len(db_dimensions) == 1 and db_dimensions[0] == embedder_dimension
+                )
             ingestion = self._ingestion_readiness()
             model_ok = not embedder_dev and not reranker_dev and db_dimension_match
             return {
@@ -817,6 +828,12 @@ class RecallEngine:
             "SELECT DISTINCT emb_dim FROM memories WHERE indexed=1 AND emb_dim>0 ORDER BY emb_dim"
         ).fetchall()
         return [int(row["emb_dim"]) for row in rows]
+
+    def _has_indexed_memories(self) -> bool:
+        row = self.client(self.default_tenant).store.conn.execute(
+            "SELECT 1 FROM memories WHERE indexed=1 LIMIT 1"
+        ).fetchone()
+        return row is not None
 
     def _ingestion_readiness(self) -> dict[str, Any]:
         roots = _ingestion_source_roots()
