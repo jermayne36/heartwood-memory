@@ -1,4 +1,4 @@
-"""Thin Hermes directory plugin backed by the public Heartwood Memory 0.2.11 package."""
+"""Thin Hermes directory plugin backed by the public Heartwood Memory 0.2.12 package."""
 from typing import Any
 
 from heartwood.adapters.hermes import HeartwoodHermesMemoryProvider

@@ -2,6 +2,21 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
+## [0.2.12] - 2026-12-09
+
+### Added
+- `heartwood connect` configures local MCP coding tools to use one shared store (#80).
+- `heartwood connect --remote` configures tools to use a shared Team gateway (#81).
+- A Herdr plugin supports signed handoffs, and a guide shows Claude Code and Codex using one memory store (#71).
+
+### Fixed
+- MCP discovery is answered before the models load, so clients that ask for tools straight away, including the Cursor CLI 2026.12.04 build, see them (#82).
+- The recall daemon starts on an empty store (#84).
+
+### Changed
+- Agent Plugin and Hermes package pins and setup docs are updated for this release (#78).
+- Internal working notes and their README links are removed from the public docs (#79).
+
 ## [0.2.11] - 2026-11-26
 
 ### Security

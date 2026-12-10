@@ -22,7 +22,7 @@ Set the new, unpublished version:
 export RELEASE_VERSION="X.Y.Z"
 ```
 
-Update all six release surfaces:
+Update the release surfaces:
 
 - `pyproject.toml`: `[project].version`
 - `heartwood/__init__.py`: `__version__`
@@ -30,6 +30,11 @@ Update all six release surfaces:
 - `tests/test_version_consistency.py`: expected version
 - `CHANGELOG.md`: move `[Unreleased]` entries into a dated release section
 - `bench/trust_benchmark/__init__.py`: `TARGET_HEARTWOOD_VERSION` (the benchmark protocol has its own version)
+- `plugins/agent-plugin/`: package pin in `mcp.json` and current-release setup docs
+- `plugins/hermes/`: package pin in `plugin.yaml`, entry-point docstring, and current-release setup docs
+
+Search the repository for the previous version and update references to the current
+release. Leave dated changelog entries and historical verification records alone.
 
 Verify the version is internally consistent and absent from PyPI:
 

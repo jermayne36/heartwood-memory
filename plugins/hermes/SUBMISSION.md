@@ -11,7 +11,7 @@ Adds `plugin-catalog/heartwood.yaml`, pointing at the reviewed Heartwood plugin
 implementation commit in `jermayne36/heartwood-memory`, subdirectory
 `plugins/hermes`.
 
-The plugin uses the public Heartwood evaluation package (`heartwood-memory==0.2.11`).
+The plugin uses the public Heartwood evaluation package (`heartwood-memory==0.2.12`).
 It persists completed conversation turns in local SQLite and provides recall,
 remember and subject-erasure tools through Hermes's memory-provider interface.
 It requires no account or API key. Default embedding/reranking models may be
