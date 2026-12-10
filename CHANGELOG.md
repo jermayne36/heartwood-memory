@@ -2,6 +2,15 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
+## [Unreleased]
+
+### Fixed
+- `BoundedThreadingHTTPServer` now derives its TCP listen backlog (`request_queue_size`) from `max_workers` (`max(128, max_workers * 4)`) before calling `listen()`, preventing kernel accept-queue resets under concurrent connection bursts when the inherited default of `5` overflowed.
+- Connections refused at the worker-pool capacity limit now increment `refused_total`, emit a rate-limited sanitized `hw-recall connection refused category=capacity` stderr line (no peer address), report `refused_total` on listener heartbeat lines, and expose `refused_total`, `refused_at_capacity_total`, and `max_concurrent_handlers` on `/metrics`.
+
+### Security
+- HTTP connections now enforce a short wall-clock deadline (`HEARTWOOD_RECALL_REQUEST_LINE_TIMEOUT_S`, default `5.0` s, capped by the connection timeout) until the first request line arrives, closing idle or slow-drip sockets and freeing worker slots while preserving the existing TLS handshake and whole-connection timeouts.
+
 ## [0.2.12] - 2026-12-09
 
 ### Added
