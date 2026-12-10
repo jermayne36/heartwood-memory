@@ -89,6 +89,16 @@ Use this for **time-boxed operational records** — session snapshots, working
 notes, anything with a natural shelf life. Prefer it when the record may need to
 be read again later, or when the retirement is scheduled rather than final.
 
+**`kind` says what a record is; `valid_until` says how long it holds — never
+read shelf life from `kind`.** A `working` record with no `valid_until` stays
+current until a caller expires, supersedes, unindexes, or purges it (the memory
+tool and OpenClaw adapters write lasting files as `working` with no expiry).
+`remember()` validates and normalizes `valid_from` and `valid_until` to ISO-8601
+UTC on write (raising `ValueError` on an unparseable value and allowing an unset
+window for every kind), and every recall hit returns `created_at` (ISO-8601 UTC)
+and `valid_until` (the stored value, or `null` when unset) so callers can see
+when a record was written and until when it holds.
+
 ### 2. Unindex it — `db.set_indexed` (preserves the row, no recall reaches it)
 
 ```python

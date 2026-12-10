@@ -280,7 +280,8 @@ class MCPMemoryAPI:
                  source_spans: list[dict] | None = None,
                  policy_scope: str = "", confidence: float = 0.8,
                  salience: float = 0.5, supersedes: list[str] | str | None = None,
-                 principal: Principal | None = None) -> dict:
+                 principal: Principal | None = None,
+                 valid_until: str | None = None) -> dict:
         """Store a governed memory. Returns id plus persisted governance metadata.
 
         `supersedes` retires the listed memories in the same write (see
@@ -308,6 +309,8 @@ class MCPMemoryAPI:
         source_id_values = tuple(str(item) for item in list_value(source_ids))
         if not source_id_values and source_uri:
             source_id_values = (source_uri,)
+        if isinstance(valid_until, str) and not valid_until.strip():
+            valid_until = None
         mem_id = client.remember(
             content,
             subject=subject,
@@ -319,6 +322,7 @@ class MCPMemoryAPI:
             source=source,
             policy=policy,
             policy_scope=policy_scope or client.tenant.split(":", 1)[-1],
+            valid_until=valid_until,
             source_ids=source_id_values,
             source_spans=tuple(source_spans or ()),
             supersedes=superseded_ids,
@@ -383,6 +387,8 @@ class MCPMemoryAPI:
                     "source_ids": r["source_ids"],
                     "source_uri": r["source_uri"],
                     "created_by": r["created_by"],
+                    "created_at": r["created_at"],
+                    "valid_until": r["valid_until"],
                     "content_hash": r["content_hash"],
                     "producer_sig": r["producer_sig"],
                     "producer_key_fingerprint": r["producer_key_fingerprint"],
@@ -606,9 +612,10 @@ def _register_server(name: str, principal: Principal, get_api: Callable[[], MCPM
     def remember(content: str, subject: str, kind: str = "semantic",
                  epistemic: str = "user-stated", classification: str = "internal",
                  pii: bool = False, source_uri: str = "",
-                 supersedes: list[str] | str | None = None) -> dict:
+                 supersedes: list[str] | str | None = None,
+                 valid_until: str | None = None) -> dict:
         """Store a governed memory as this server's principal (provenance-signed, policy-tagged, audited). Returns its id.
-        Heartwood does not detect that a memory replaces an older one. When it does, pass the older ids in supersedes: they are retired in the same step and default recall stops returning them. Only memories this server's principal can read and may retire (its own, or any with a reviewer or approver role) can be superseded."""
+        Heartwood does not detect that a memory replaces an older one. When it does, pass the older ids in supersedes: they are retired in the same step and default recall stops returning them. Only memories this server's principal can read and may retire (its own, or any with a reviewer or approver role) can be superseded. Pass valid_until (ISO-8601) when the memory has a shelf life."""
         return get_api().remember(
             content,
             subject=subject,
@@ -620,6 +627,7 @@ def _register_server(name: str, principal: Principal, get_api: Callable[[], MCPM
             pii=pii,
             source_uri=source_uri,
             supersedes=supersedes,
+            valid_until=valid_until,
             principal=principal,
         )
 

@@ -30,7 +30,7 @@ from .key_lifecycle import (
     rotate_tenant_root,
 )
 from .key_custody import is_wrapped_key
-from .metadata import normalize_substrate_metadata
+from .metadata import normalize_metadata_instant, normalize_substrate_metadata
 from .policy import Principal, PolicyEnforcer
 from .provenance import Signer, chain, verify_meta
 from .receipts import (
@@ -401,6 +401,12 @@ class Heartwood:
                 )
         if principal is not None and principal.id != created_by:
             raise ValueError("created_by must equal principal.id when principal is given")
+        if isinstance(valid_from, str) and not valid_from.strip():
+            valid_from = None
+        if isinstance(valid_until, str) and not valid_until.strip():
+            valid_until = None
+        valid_from = normalize_metadata_instant(valid_from, field="valid_from")
+        valid_until = normalize_metadata_instant(valid_until, field="valid_until")
         # Resolved before anything is signed, keyed or stored, so a refused
         # supersede leaves no trace.
         superseded = self._superseded_targets(
@@ -1000,11 +1006,25 @@ class Heartwood:
             # @fail-closed(recall-incomplete-root)
             if incomplete_root:
                 continue
+            raw_valid_until = meta.get("valid_until")
+            parsed_valid_until = (
+                None if isinstance(raw_valid_until, bool) else parse_dt(raw_valid_until)
+            )
             result = {
                 "id": mem_id, "content": content, "score": round(score, 4),
                 "epistemic": meta["epistemic"], "confidence": meta["confidence"],
                 "content_hash": meta["content_hash"],
                 "created_by": meta["created_by"],
+                "created_at": (
+                    created_at_dt.astimezone(timezone.utc).isoformat()
+                    if (created_at_dt := parse_dt(meta.get("created_at"))) is not None
+                    else None
+                ),
+                "valid_until": (
+                    parsed_valid_until.astimezone(timezone.utc).isoformat()
+                    if parsed_valid_until is not None
+                    else raw_valid_until
+                ),
                 "source_uri": meta.get("source", {}).get("uri"),
                 "producer_sig": meta["producer_sig"],
                 "producer_key_fingerprint": _producer_key_fingerprint(
