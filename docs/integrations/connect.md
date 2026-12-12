@@ -36,9 +36,11 @@ behind `heartwood anchor-fingerprint` with `HEARTWOOD_KEY_CUSTODY_ROOT_B64` in
 memory. During a dry run on a brand-new database path, no file is created and
 the preview notes that `--write` will initialize the store's `chain_id` and
 compute the fingerprint; on an existing store, dry run reads `chain_id`
-read-only and previews the exact fingerprint. To run `connect` in a shell that
-does not hold `HEARTWOOD_KEY_CUSTODY_ROOT_B64`, compute the fingerprint first
-with `heartwood anchor-fingerprint` and pass `--anchor-root-fingerprint`:
+without writing to the database and previews the exact fingerprint. A dry run
+against an existing store may leave empty SQLite side files (`-wal`/`-shm`);
+they hold no data. To run `connect` in a shell that does not hold
+`HEARTWOOD_KEY_CUSTODY_ROOT_B64`, compute the fingerprint first with
+`heartwood anchor-fingerprint` and pass `--anchor-root-fingerprint`:
 
 ```sh
 FINGERPRINT="$(heartwood anchor-fingerprint \
@@ -137,7 +139,9 @@ delete/forget tool is enabled. Wrapped stores need the root for reading too.
 
 The preview prints only the inserted or replaced lines (unified-diff style with
 their line number and UTF-8 byte range). It omits adjacent settings, which may
-contain secrets. No file is created during a dry run.
+contain secrets. A dry run against a new store creates no files. Against an
+existing store, it may leave empty SQLite side files (`-wal`/`-shm`); they hold
+no data.
 `--write` saves a private, uniquely named backup before replacing each config.
 A backup for a new file is empty. Repeating the command creates no extra backups
 or changes. Restore an existing config by copying its reported backup over it;
