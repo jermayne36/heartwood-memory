@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "heartwood-memory"
-version = "0.2.13"
+version = "0.2.14"
 description = "Governed, provenance-first agent memory for AI systems."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -62,14 +62,10 @@ recall = [
 mcp = [
   "mcp>=1",
 ]
-postgres = [
-  "psycopg[binary]>=3.2",
-]
 dev = [
   "build>=1.2",
   "cryptography>=42",
   "mcp>=1",
-  "psycopg[binary]>=3.2",
   "pytest>=8",
   "ruff>=0.15,<0.16",
   "sqlite-vec>=0.1.6",
