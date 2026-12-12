@@ -14,7 +14,8 @@ A bare `--tenant my-project` is normalized to `tenant:my-project` before
 planning, and the dry-run preview shows the final `HEARTWOOD_TENANT` value.
 `--key-id` sets the non-secret custody key ID written to every config; if
 omitted, `connect` reads `HEARTWOOD_KEY_CUSTODY_KEY_ID` from the current shell
-and refuses to guess when neither is set.
+and refuses to guess when neither is set. Key IDs reject `$`, `{`, and `}` so
+variable-expansion placeholders cannot be placed in the non-secret key ID field.
 
 `--tools all` is the default. Select tools with comma-separated names, for
 example `--tools claude-code,codex,gemini` (`vscode` is accepted as an alias
@@ -38,11 +39,24 @@ manager when launching each tool. Connect never opens the store or reads the
 root. Configs contain only the tool's variable reference for the root; Codex
 uses `env_vars` to forward `HEARTWOOD_KEY_CUSTODY_ROOT_B64`. Every generated
 entry sets `HEARTWOOD_KEY_CUSTODY_KEY_ID` literally (it is not secret) so tools
-that filter their environment—such as Codex—always pass the same key ID. If an
-MCP server starts against a store whose active wrapped envelopes use a
-different key ID (or starts without custody against a wrapped store), the
-server refuses to start rather than splitting encryption across key IDs; see
-the [custody guide](../security/key-custody.md).
+that filter their environment—such as Codex—always pass the same key ID. At
+startup (and before lazy initialization or writes), the MCP server validates
+`HEARTWOOD_KEY_CUSTODY_ROOT_B64` and checks active wrapped envelopes for its
+tenant. It refuses to start—and writes nothing—when:
+
+- `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is missing or empty while
+  `HEARTWOOD_KEY_CUSTODY_KEY_ID` is set, or when the store holds wrapped keys;
+- `HEARTWOOD_KEY_CUSTODY_ROOT_B64` looks like an unexpanded `${...}` or
+  `{env:...}` variable reference (start the tool from a new terminal after the
+  variable is exported);
+- `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is not valid base64/base64url or decodes to
+  fewer than 32 bytes;
+- the store holds active wrapped envelopes under a different key ID, or the
+  configured root cannot unwrap an existing active wrapped key (even when the
+  key ID matches).
+
+None of these errors echo the custody root value; see the [custody
+guide](../security/key-custody.md).
 
 Codex marks Heartwood `required`, so Codex does not start when the Heartwood
 server cannot start; delete `required = true` from `[mcp_servers.heartwood]` to

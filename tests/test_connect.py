@@ -106,6 +106,21 @@ def test_key_id_required_and_env_fallback(home, monkeypatch, capsys):
     assert blank.value.code == 2
 
 
+@pytest.mark.parametrize(
+    'bad_key_id',
+    ['${HEARTWOOD_KEY_CUSTODY_ROOT_B64}', '{env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}', '$SENTINEL_VAR'],
+)
+def test_key_id_rejects_variable_expansion_characters(home, capsys, bad_key_id):
+    db = home / 'shared.sqlite'
+    with pytest.raises(SystemExit) as exited:
+        main(['--tools', 'claude-code', '--db', str(db), '--tenant', 'laptop', '--key-id', bad_key_id, '--write'])
+    assert exited.value.code == 2
+    output = capsys.readouterr()
+    assert 'variable-expansion' in output.err
+    assert bad_key_id not in output.err + output.out
+    assert not (home / '.claude.json').exists()
+
+
 @pytest.mark.parametrize('bad_tenant', ['', '   ', 'tenant:', ':laptop', 'bad\ntenant'])
 def test_invalid_tenant_refused(home, bad_tenant):
     with pytest.raises(SystemExit) as error:

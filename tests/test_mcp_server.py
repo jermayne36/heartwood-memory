@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -30,6 +32,7 @@ from heartwood.key_custody import envelope_key_id, root_to_b64  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 TENANT = "tenant:laptop"
 TEST_ROOT_B64 = root_to_b64(bytes([47]) * 32)
+OTHER_ROOT_B64 = root_to_b64(bytes([99]) * 32)
 KEY_ID = "local-root-v1"
 
 DEV_MCP_RUNNER = """
@@ -370,3 +373,489 @@ def test_connect_generated_claude_and_codex_configs_round_trip(tmp_path, monkeyp
 
     asyncio.run(round_trip())
     assert _stored_key_ids(db_path) == [("repo:laptop", KEY_ID)]
+
+
+def _clean_env(extra: dict[str, str]) -> dict[str, str]:
+    env = {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR", "SYSTEMROOT") if key in os.environ}
+    env["PYTHONPATH"] = str(ROOT)
+    env.update(extra)
+    return env
+
+
+def test_wrong_custody_root_same_key_id_refuses_to_start_and_writes_nothing(tmp_path, monkeypatch):
+    """@positive-control(mcp-custody-root): fails on ce9f21c where only key IDs are compared."""
+    db_path = tmp_path / "memory.sqlite"
+    emb, rer = dev_models()
+
+    # Writer 1 seeds the store under Root 1 + KEY_ID.
+    w1_db = Heartwood(
+        path=db_path,
+        tenant=TENANT,
+        embedder=emb,
+        reranker=rer,
+        key_custodian=LocalKmsCustodian(bytes([47]) * 32, key_id=KEY_ID),
+    )
+    try:
+        mem_id = w1_db.remember(
+            "Seeded under root one.",
+            subject="subject:alpha",
+            created_by="agent:claude-code",
+        )
+        assert _stored_key_ids(db_path) == [("subject:alpha", KEY_ID)]
+
+        # Writer 2 has the SAME key ID but a DIFFERENT custody root (Root 2).
+        monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+        monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+        monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", OTHER_ROOT_B64)
+        monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+        monkeypatch.setenv("HEARTWOOD_MCP_PRINCIPAL_ID", "agent:codex")
+        monkeypatch.setenv("HEARTWOOD_MCP_ALLOWED_TOOLS", "recall,remember,health")
+
+        # Startup path check refuses even while Writer 1 holds the WAL database open.
+        with pytest.raises(ValueError) as stdio_exc:
+            _build_stdio_server()
+        stdio_msg = str(stdio_exc.value)
+        assert "wrong custody root" in stdio_msg.lower()
+        assert KEY_ID in stdio_msg
+        assert TEST_ROOT_B64 not in stdio_msg
+        assert OTHER_ROOT_B64 not in stdio_msg
+
+        # build_server with an explicitly opened Heartwood client also refuses before serving.
+        w2_db = Heartwood(
+            path=db_path,
+            tenant=TENANT,
+            embedder=emb,
+            reranker=rer,
+            key_custodian=LocalKmsCustodian(bytes([99]) * 32, key_id=KEY_ID),
+        )
+        try:
+            with pytest.raises(ValueError) as build_exc:
+                w2_server, _, _ = build_server(w2_db)
+                # Reached only on unpatched code, where Writer 2 would split the store.
+                _call_inproc(
+                    w2_server,
+                    "remember",
+                    {"content": "Split root write.", "subject": "subject:beta"},
+                )
+            build_msg = str(build_exc.value)
+            assert "wrong custody root" in build_msg.lower()
+            assert TEST_ROOT_B64 not in build_msg
+            assert OTHER_ROOT_B64 not in build_msg
+        finally:
+            w2_db.close()
+
+        # Real stdio subprocess refuses to start and leaks neither root.
+        done = subprocess.run(
+            [sys.executable, "-m", "heartwood.adapters.mcp_server"],
+            env=_clean_env({
+                "HEARTWOOD_DB_PATH": str(db_path),
+                "HEARTWOOD_TENANT": TENANT,
+                "HEARTWOOD_KEY_CUSTODY_ROOT_B64": OTHER_ROOT_B64,
+                "HEARTWOOD_KEY_CUSTODY_KEY_ID": KEY_ID,
+                "HEARTWOOD_MCP_PRINCIPAL_ID": "agent:codex",
+                "HEARTWOOD_MCP_ALLOWED_TOOLS": "recall,remember,health",
+            }),
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        assert done.returncode != 0
+        assert "wrong custody root" in done.stderr.lower()
+        assert TEST_ROOT_B64 not in done.stderr
+        assert OTHER_ROOT_B64 not in done.stderr
+
+        # Store remains intact with only Writer 1's key and readable content.
+        assert _stored_key_ids(db_path) == [("subject:alpha", KEY_ID)]
+        assert w1_db.read_content(mem_id) == "Seeded under root one."
+    finally:
+        w1_db.close()
+
+
+def test_concurrent_empty_start_refuses_wrong_root_same_key_id_on_write(tmp_path):
+    """Two servers opening an empty DB with the same key ID and different roots must not split."""
+    db_path = tmp_path / "memory.sqlite"
+    emb, rer = dev_models()
+    db1 = Heartwood(
+        path=db_path,
+        tenant=TENANT,
+        embedder=emb,
+        reranker=rer,
+        key_custodian=LocalKmsCustodian(bytes([47]) * 32, key_id=KEY_ID),
+    )
+    db2 = Heartwood(
+        path=db_path,
+        tenant=TENANT,
+        embedder=emb,
+        reranker=rer,
+        key_custodian=LocalKmsCustodian(bytes([99]) * 32, key_id=KEY_ID),
+    )
+    try:
+        api1 = MCPMemoryAPI(db1)
+        api2 = MCPMemoryAPI(db2)
+        saved = api1.remember("First writer sets root 1.", subject="subject:alpha", created_by="agent:claude-code")
+        assert saved["ok"] is True
+
+        with pytest.raises(ValueError) as exc_info:
+            api2.remember("Second writer must not split root.", subject="subject:beta", created_by="agent:codex")
+        assert "wrong custody root" in str(exc_info.value).lower()
+        assert TEST_ROOT_B64 not in str(exc_info.value)
+        assert OTHER_ROOT_B64 not in str(exc_info.value)
+        assert _stored_key_ids(db_path) == [("subject:alpha", KEY_ID)]
+    finally:
+        db1.close()
+        db2.close()
+
+
+@pytest.mark.parametrize(
+    ("second_root_byte", "second_key_id", "expected_phrase"),
+    [
+        (99, KEY_ID, "wrong custody root"),
+        (47, "other-root-v2", KEY_ID),
+    ],
+    ids=["wrong-root-same-key-id", "wrong-key-id"],
+)
+def test_memory_tool_write_refuses_split_custody(
+    tmp_path, second_root_byte, second_key_id, expected_phrase
+):
+    """Isolates the mutating MCPMemoryAPI.memory() write-time custody check."""
+    db_path = tmp_path / "memory.sqlite"
+    emb, rer = dev_models()
+    db1 = Heartwood(
+        path=db_path,
+        tenant=TENANT,
+        embedder=emb,
+        reranker=rer,
+        key_custodian=LocalKmsCustodian(bytes([47]) * 32, key_id=KEY_ID),
+    )
+    db2 = Heartwood(
+        path=db_path,
+        tenant=TENANT,
+        embedder=emb,
+        reranker=rer,
+        key_custodian=LocalKmsCustodian(bytes([second_root_byte]) * 32, key_id=second_key_id),
+    )
+    try:
+        api1 = MCPMemoryAPI(db1)
+        api2 = MCPMemoryAPI(db2)
+        api1.remember("Seeded before memory tool write.", subject="subject:alpha", created_by="agent:claude-code")
+
+        with pytest.raises(ValueError) as exc_info:
+            api2.memory("create", path="/memories/split.md", file_text="Must not write.")
+        assert expected_phrase in str(exc_info.value).lower() or expected_phrase in str(exc_info.value)
+        assert _stored_key_ids(db_path) == [("subject:alpha", KEY_ID)]
+    finally:
+        db1.close()
+        db2.close()
+
+
+@pytest.mark.parametrize(
+    ("second_root_b64", "second_key_id", "expected_substring"),
+    [
+        (OTHER_ROOT_B64, KEY_ID, "wrong custody root"),
+        (TEST_ROOT_B64, "other-root-v2", KEY_ID),
+    ],
+    ids=["wrong-root-same-key-id", "wrong-key-id"],
+)
+def test_stdio_lazy_init_refuses_health_on_custody_mismatch(
+    tmp_path, second_root_b64, second_key_id, expected_substring
+):
+    """Isolates the get_api() lazy-init hook via a read-only `health` call."""
+    db_path = tmp_path / "memory.sqlite"
+    env = _clean_env({
+        "HEARTWOOD_DB_PATH": str(db_path),
+        "HEARTWOOD_TENANT": TENANT,
+        "HEARTWOOD_KEY_CUSTODY_ROOT_B64": second_root_b64,
+        "HEARTWOOD_KEY_CUSTODY_KEY_ID": second_key_id,
+        "HEARTWOOD_MCP_PRINCIPAL_ID": "agent:codex",
+        "HEARTWOOD_MCP_ALLOWED_TOOLS": "recall,remember,health",
+    })
+    params = StdioServerParameters(command=sys.executable, args=["-c", DEV_MCP_RUNNER], env=env, cwd=tmp_path)
+
+    async def exercise():
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=15)) as session:
+                await session.initialize()
+                emb, rer = dev_models()
+                with closing(
+                    Heartwood(
+                        path=db_path,
+                        tenant=TENANT,
+                        embedder=emb,
+                        reranker=rer,
+                        key_custodian=LocalKmsCustodian(bytes([47]) * 32, key_id=KEY_ID),
+                    )
+                ) as w1:
+                    w1.remember("Seeded after startup.", subject="subject:alpha", created_by="agent:claude-code")
+                result = await session.call_tool("health", {})
+                assert result.isError is True
+                text = " ".join(getattr(block, "text", "") for block in result.content)
+                assert expected_substring in text.lower() or expected_substring in text
+                assert "Heartwood initialization failed" not in text
+                assert TEST_ROOT_B64 not in text
+                assert OTHER_ROOT_B64 not in text
+
+    asyncio.run(exercise())
+    assert _stored_key_ids(db_path) == [("subject:alpha", KEY_ID)]
+
+
+@pytest.mark.parametrize(
+    ("raw_root", "sentinel"),
+    [
+        ("${HEARTWOOD_KEY_CUSTODY_ROOT_B64}", None),
+        ("${env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}", "env:HEARTWOOD_KEY_CUSTODY_ROOT_B64"),
+        ("{env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}", "{env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}"),
+        ("$HEARTWOOD_KEY_CUSTODY_ROOT_B64", "$HEARTWOOD_KEY_CUSTODY_ROOT_B64"),
+        (
+            "${SECRET_SENTINEL_UNEXPANDED_VAR_THAT_EXCEEDS_44_CHARS_LONG}",
+            "SECRET_SENTINEL_UNEXPANDED_VAR_THAT_EXCEEDS_44_CHARS_LONG",
+        ),
+    ],
+)
+def test_unexpanded_custody_root_reference_gives_clear_error_without_echo(
+    tmp_path, monkeypatch, raw_root, sentinel
+):
+    """@positive-control(mcp-custody-root-env): unexpanded ${...} gives actionable error without echo."""
+    db_path = tmp_path / "memory.sqlite"
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", raw_root)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+
+    for entry in (_build_stdio_server, build_server):
+        with pytest.raises(ValueError) as exc_info:
+            entry()
+        msg = str(exc_info.value)
+        assert "HEARTWOOD_KEY_CUSTODY_ROOT_B64" in msg
+        assert "unexpanded" in msg.lower()
+        assert "start the tool from a new terminal after the variable is exported" in msg
+        assert "Heartwood initialization failed" not in msg
+        assert raw_root not in msg
+        if sentinel:
+            assert sentinel not in msg
+
+    done = subprocess.run(
+        [sys.executable, "-m", "heartwood.adapters.mcp_server"],
+        env=_clean_env({
+            "HEARTWOOD_DB_PATH": str(db_path),
+            "HEARTWOOD_TENANT": TENANT,
+            "HEARTWOOD_KEY_CUSTODY_ROOT_B64": raw_root,
+            "HEARTWOOD_KEY_CUSTODY_KEY_ID": KEY_ID,
+        }),
+        input="",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert done.returncode != 0
+    assert "unexpanded" in done.stderr.lower()
+    assert "start the tool from a new terminal after the variable is exported" in done.stderr
+    assert raw_root not in done.stderr
+    if sentinel:
+        assert sentinel not in done.stderr
+    assert not db_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("root_value", "key_id_value"),
+    [
+        (None, KEY_ID),
+        ("", KEY_ID),
+        ("   ", KEY_ID),
+        ("", None),
+    ],
+    ids=["unset-root-with-key-id", "empty-root-with-key-id", "blank-root-with-key-id", "explicit-empty-root"],
+)
+def test_missing_custody_root_refuses_to_start_with_clear_error(
+    tmp_path, monkeypatch, root_value, key_id_value
+):
+    """@positive-control(mcp-custody-root-env): missing/empty root fails closed rather than writing raw DEKs."""
+    db_path = tmp_path / "memory.sqlite"
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    if root_value is None:
+        monkeypatch.delenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", raising=False)
+    else:
+        monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", root_value)
+    if key_id_value is None:
+        monkeypatch.delenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", raising=False)
+    else:
+        monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", key_id_value)
+
+    for entry in (_build_stdio_server, build_server):
+        with pytest.raises(ValueError) as exc_info:
+            entry()
+        msg = str(exc_info.value)
+        assert "HEARTWOOD_KEY_CUSTODY_ROOT_B64" in msg
+        assert "missing" in msg.lower()
+        assert "Heartwood initialization failed" not in msg
+        if key_id_value:
+            assert key_id_value in msg
+
+    sub_env: dict[str, str] = {"HEARTWOOD_DB_PATH": str(db_path), "HEARTWOOD_TENANT": TENANT}
+    if root_value is not None:
+        sub_env["HEARTWOOD_KEY_CUSTODY_ROOT_B64"] = root_value
+    if key_id_value is not None:
+        sub_env["HEARTWOOD_KEY_CUSTODY_KEY_ID"] = key_id_value
+    done = subprocess.run(
+        [sys.executable, "-m", "heartwood.adapters.mcp_server"],
+        env=_clean_env(sub_env),
+        input="",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert done.returncode != 0
+    assert "HEARTWOOD_KEY_CUSTODY_ROOT_B64" in done.stderr
+    assert "missing" in done.stderr.lower()
+    assert not db_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("bad_root", "expected_keyword", "sentinel"),
+    [
+        (
+            "not valid base64! SENTINEL_BAD_B64_9F2A with spaces and enough words to exceed 32 bytes",
+            "base64",
+            "SENTINEL_BAD_B64_9F2A",
+        ),
+        (
+            "SENTINELBADPAD" + "A" * 29 + "==",
+            "base64",
+            "SENTINELBADPAD",
+        ),
+        (
+            "SENTINELMOD1" + "A" * 33,
+            "base64",
+            "SENTINELMOD1",
+        ),
+        (
+            "SENTINEL+MIX-ALPHA/BETA_" + "A" * 20,
+            "base64",
+            "SENTINEL+MIX",
+        ),
+        (
+            root_to_b64(bytes([19]) * 16),
+            "length",
+            root_to_b64(bytes([19]) * 16),
+        ),
+        (
+            root_to_b64(bytes([23]) * 31),
+            "length",
+            root_to_b64(bytes([23]) * 31),
+        ),
+    ],
+    ids=[
+        "non-base64-long-text",
+        "invalid-padding",
+        "invalid-mod4-length",
+        "mixed-std-and-urlsafe-alphabet",
+        "too-short-16-bytes",
+        "too-short-31-bytes",
+    ],
+)
+def test_invalid_base64_and_wrong_length_custody_root_refuse_without_echo(
+    tmp_path, monkeypatch, bad_root, expected_keyword, sentinel
+):
+    """@positive-control(mcp-custody-root-env): invalid base64 or short root fails clearly without echo."""
+    db_path = tmp_path / "memory.sqlite"
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", bad_root)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+
+    for entry in (_build_stdio_server, build_server):
+        with pytest.raises(ValueError) as exc_info:
+            entry()
+        msg = str(exc_info.value)
+        assert "HEARTWOOD_KEY_CUSTODY_ROOT_B64" in msg
+        assert expected_keyword in msg.lower()
+        assert "Heartwood initialization failed" not in msg
+        assert bad_root not in msg
+        assert sentinel not in msg
+
+    done = subprocess.run(
+        [sys.executable, "-m", "heartwood.adapters.mcp_server"],
+        env=_clean_env({
+            "HEARTWOOD_DB_PATH": str(db_path),
+            "HEARTWOOD_TENANT": TENANT,
+            "HEARTWOOD_KEY_CUSTODY_ROOT_B64": bad_root,
+            "HEARTWOOD_KEY_CUSTODY_KEY_ID": KEY_ID,
+        }),
+        input="",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert done.returncode != 0
+    assert "HEARTWOOD_KEY_CUSTODY_ROOT_B64" in done.stderr
+    assert expected_keyword in done.stderr.lower()
+    assert bad_root not in done.stderr
+    assert sentinel not in done.stderr
+    assert not db_path.exists()
+
+
+def test_standard_padded_base64_32_byte_root_is_accepted(tmp_path, monkeypatch):
+    std_b64 = base64.b64encode(bytes([251, 255, 254, 239]) * 8).decode("ascii")
+    assert "+" in std_b64 and "/" in std_b64 and std_b64.endswith("=")
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(tmp_path / "memory.sqlite"))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", std_b64)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+    assert _build_stdio_server() is not None
+
+
+def test_malformed_envelope_and_newline_key_id_fail_closed_safely(tmp_path, monkeypatch):
+    db_path = tmp_path / "memory.sqlite"
+    emb, rer = dev_models()
+    with closing(Heartwood(path=db_path, tenant=TENANT, embedder=emb, reranker=rer)) as db:
+        db.remember("Seed schema.", subject="subject:init", created_by="agent:test")
+
+    # Non-object JSON envelope (hwkw1:[1]) must fail closed with ValueError, not AttributeError.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO keys (tenant, subject, dek, state) VALUES (?, ?, ?, 'active')",
+            (TENANT, "subject:badjson", b"hwkw1:[1]"),
+        )
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", TEST_ROOT_B64)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+    with pytest.raises(ValueError, match="missing or unreadable key ID"):
+        _build_stdio_server()
+
+    # Store-supplied key ID containing a newline must be quoted rather than injected raw.
+    injected_env = b"hwkw1:" + json.dumps({"v": 1, "key_id": "bad\nid"}).encode("utf-8")
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("DELETE FROM keys WHERE tenant=?", (TENANT,))
+        conn.execute(
+            "INSERT INTO keys (tenant, subject, dek, state) VALUES (?, ?, ?, 'active')",
+            (TENANT, "subject:nl", injected_env),
+        )
+    monkeypatch.delenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", raising=False)
+    monkeypatch.delenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", raising=False)
+    with pytest.raises(ValueError) as nl_exc:
+        _build_stdio_server()
+    assert "\n" not in str(nl_exc.value)
+    assert "'bad\\nid'" in str(nl_exc.value)
+
+
+def test_other_tenant_different_root_same_key_id_does_not_block_unrelated_tenant(tmp_path, monkeypatch):
+    db_path = tmp_path / "memory.sqlite"
+    emb, rer = dev_models()
+    with closing(
+        Heartwood(
+            path=db_path,
+            tenant="tenant:other",
+            embedder=emb,
+            reranker=rer,
+            key_custodian=LocalKmsCustodian(bytes([99]) * 32, key_id=KEY_ID),
+        )
+    ) as db:
+        db.remember("Other tenant memory.", subject="subject:other", created_by="agent:other")
+
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", TEST_ROOT_B64)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+    assert _build_stdio_server() is not None

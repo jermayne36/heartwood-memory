@@ -65,6 +65,8 @@ def _normalize_key_id(value: str | None) -> str:
     text = value.strip()
     if any(ord(char) < 32 or ord(char) == 127 for char in text):
         raise ConfigError('custody key ID must not contain control characters')
+    if any(char in '${}' for char in text):
+        raise ConfigError('custody key ID must not contain variable-expansion characters ($, {, })')
     return text
 
 

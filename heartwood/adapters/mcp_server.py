@@ -28,8 +28,11 @@ HEARTWOOD_MCP_ALLOWED_TOOLS, e.g. HEARTWOOD_MCP_ALLOWED_TOOLS=recall,remember,fo
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import inspect
 import os
+import re
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping
@@ -45,8 +48,8 @@ from ..envelope import CLASSIFICATION_RANK
 from ..ergonomics import attr_pairs, list_value, normalize_tenant, policy_from, principal_from
 from ..key_custody import (
     KeyCustodian,
+    LocalKmsCustodian,
     RawKeyCustodian,
-    custodian_from_env,
     envelope_key_id,
     is_wrapped_key,
 )
@@ -490,30 +493,135 @@ class MCPMemoryAPI:
         ).handle(cmd)
 
 
-class CustodyKeyIdMismatchError(ValueError):
+_CUSTODY_ROOT_ENV = "HEARTWOOD_KEY_CUSTODY_ROOT_B64"
+_CUSTODY_KEY_ID_ENV = "HEARTWOOD_KEY_CUSTODY_KEY_ID"
+_UNEXPANDED_ENV_REF_RE = re.compile(
+    r"(?:\$\{[^}]*\}|\{env:[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)"
+)
+_STRICT_BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]+={0,2}|[A-Za-z0-9_-]+={0,2})")
+
+
+class CustodyConfigError(ValueError):
+    """Raised when the MCP server's custody environment or store custody check fails."""
+
+
+class CustodyKeyIdMismatchError(CustodyConfigError):
     """Raised when a store holds wrapped DEKs under a key ID other than this server's."""
 
 
-def _check_wrapped_key_ids(
+class CustodyRootMismatchError(CustodyConfigError):
+    """Raised when a server's custody root cannot unwrap an existing wrapped DEK."""
+
+
+def _looks_like_unexpanded_env_ref(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped:
+        return False
+    if "${" in stripped and "}" in stripped:
+        return True
+    if "{env:" in stripped and "}" in stripped:
+        return True
+    return bool(_UNEXPANDED_ENV_REF_RE.fullmatch(stripped))
+
+
+def _custodian_from_env(environ: Mapping[str, str] | None = None) -> KeyCustodian:
+    """Resolve and strictly validate the MCP server's key custodian from env.
+
+    Never echoes HEARTWOOD_KEY_CUSTODY_ROOT_B64 in any error message.
+    """
+    env = os.environ if environ is None else environ
+    root_present = _CUSTODY_ROOT_ENV in env
+    raw_root = env.get(_CUSTODY_ROOT_ENV)
+    raw_key_id = env.get(_CUSTODY_KEY_ID_ENV)
+    key_id = raw_key_id.strip() if isinstance(raw_key_id, str) else ""
+
+    if raw_root is None or not raw_root.strip():
+        if key_id:
+            raise CustodyConfigError(
+                f"{_CUSTODY_ROOT_ENV} is missing, but {_CUSTODY_KEY_ID_ENV}={key_id!r} is set. "
+                f"Export {_CUSTODY_ROOT_ENV} (a 32-byte base64url key) and "
+                "start the tool from a new terminal after the variable is exported."
+            )
+        if root_present:
+            raise CustodyConfigError(
+                f"{_CUSTODY_ROOT_ENV} is missing (set to an empty value). "
+                f"Export {_CUSTODY_ROOT_ENV} (a 32-byte base64url key) and "
+                "start the tool from a new terminal after the variable is exported, "
+                "or unset it for an unwrapped raw-local store."
+            )
+        return RawKeyCustodian()
+
+    if _looks_like_unexpanded_env_ref(raw_root):
+        raise CustodyConfigError(
+            f"{_CUSTODY_ROOT_ENV} looks like an unexpanded ${{...}} variable reference "
+            "instead of a base64 key; start the tool from a new terminal after the variable is exported."
+        )
+
+    if not _STRICT_BASE64_RE.fullmatch(raw_root):
+        raise CustodyConfigError(
+            f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url. "
+            "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
+        )
+
+    if "=" in raw_root:
+        if len(raw_root) % 4 != 0:
+            raise CustodyConfigError(
+                f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url (invalid padding). "
+                "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
+            )
+        padded = raw_root
+    else:
+        if len(raw_root) % 4 == 1:
+            raise CustodyConfigError(
+                f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url. "
+                "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
+            )
+        padded = raw_root + "=" * ((4 - len(raw_root) % 4) % 4)
+
+    normalized = padded.replace("-", "+").replace("_", "/")
+    try:
+        decoded = base64.b64decode(normalized, validate=True)
+    except (binascii.Error, ValueError):
+        raise CustodyConfigError(
+            f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url. "
+            "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
+        ) from None
+
+    if len(decoded) < 32:
+        raise CustodyConfigError(
+            f"{_CUSTODY_ROOT_ENV} has the wrong length: it must decode to at least 32 bytes "
+            "(43 unpadded or 44 padded base64url characters for a 32-byte key)."
+        )
+
+    return LocalKmsCustodian(
+        root_key=decoded[:32],
+        key_id=key_id or "env-root",
+    )
+
+
+def _check_wrapped_keys(
     tenant: str,
-    envelopes: list[bytes],
+    envelopes: list[tuple[str, bytes]],
     custodian: KeyCustodian,
 ) -> None:
-    """Fail closed when active wrapped DEKs in `tenant` use a different key ID."""
+    """Fail closed when active wrapped DEKs in `tenant` don't match this server's custody."""
     wrapped_ids: set[str] = set()
+    first_wrapped: tuple[str, bytes] | None = None
     malformed = False
-    for blob in envelopes:
+    for subject, blob in envelopes:
         if not is_wrapped_key(blob):
             continue
         try:
             kid = envelope_key_id(blob)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
             malformed = True
             continue
         if not isinstance(kid, str) or not kid:
             malformed = True
         else:
             wrapped_ids.add(kid)
+            if first_wrapped is None:
+                first_wrapped = (subject, blob)
     if not wrapped_ids and not malformed:
         return
 
@@ -528,20 +636,20 @@ def _check_wrapped_key_ids(
             ids_text = ", ".join(repr(kid) for kid in sorted(wrapped_ids))
             label = "key ID" if len(wrapped_ids) == 1 else "key IDs"
             hint = (
-                " Set HEARTWOOD_KEY_CUSTODY_ROOT_B64 and "
-                f"HEARTWOOD_KEY_CUSTODY_KEY_ID={next(iter(wrapped_ids))}."
+                f" Set {_CUSTODY_ROOT_ENV} and "
+                f"{_CUSTODY_KEY_ID_ENV}={next(iter(wrapped_ids))!r}."
                 if len(wrapped_ids) == 1
-                else " Set HEARTWOOD_KEY_CUSTODY_ROOT_B64 and the matching HEARTWOOD_KEY_CUSTODY_KEY_ID."
+                else f" Set {_CUSTODY_ROOT_ENV} and the matching {_CUSTODY_KEY_ID_ENV}."
             )
             raise CustodyKeyIdMismatchError(
                 f"Store custody mismatch for tenant {tenant!r}: store holds wrapped envelopes "
-                f"under {label} {ids_text}, but this server has no custody root configured "
+                f"under {label} {ids_text}, but {_CUSTODY_ROOT_ENV} is missing "
                 f"({custodian.name}).{hint}"
             )
         raise CustodyKeyIdMismatchError(
             f"Store custody mismatch for tenant {tenant!r}: store holds a wrapped envelope "
-            f"with a missing or unreadable key ID, and this server has no custody root "
-            f"configured ({custodian.name})."
+            f"with a missing or unreadable key ID, and {_CUSTODY_ROOT_ENV} is missing "
+            f"({custodian.name})."
         )
 
     mismatched = sorted(kid for kid in wrapped_ids if kid != configured_key_id)
@@ -549,7 +657,7 @@ def _check_wrapped_key_ids(
         raise CustodyKeyIdMismatchError(
             f"Store custody key ID mismatch for tenant {tenant!r}: store holds a wrapped "
             f"envelope with a missing or unreadable key ID, which cannot match this server's "
-            f"HEARTWOOD_KEY_CUSTODY_KEY_ID={configured_key_id!r}."
+            f"{_CUSTODY_KEY_ID_ENV}={configured_key_id!r}."
         )
     if mismatched:
         if len(mismatched) == 1:
@@ -557,21 +665,45 @@ def _check_wrapped_key_ids(
             raise CustodyKeyIdMismatchError(
                 f"Store custody key ID mismatch for tenant {tenant!r}: store holds wrapped "
                 f"envelopes under key ID {expected!r}, but this server is configured with "
-                f"HEARTWOOD_KEY_CUSTODY_KEY_ID={configured_key_id!r}. "
-                f"Set HEARTWOOD_KEY_CUSTODY_KEY_ID={expected} so every tool uses the same key ID."
+                f"{_CUSTODY_KEY_ID_ENV}={configured_key_id!r}. "
+                f"Set {_CUSTODY_KEY_ID_ENV}={expected!r} so every tool uses the same key ID."
             )
         ids_text = ", ".join(repr(kid) for kid in mismatched)
         raise CustodyKeyIdMismatchError(
             f"Store custody key ID mismatch for tenant {tenant!r}: store holds wrapped "
             f"envelopes under key IDs {ids_text}, which do not match this server's "
-            f"HEARTWOOD_KEY_CUSTODY_KEY_ID={configured_key_id!r}. "
+            f"{_CUSTODY_KEY_ID_ENV}={configured_key_id!r}. "
             "Reconcile the store's custody keys and configure every tool with the same "
-            "HEARTWOOD_KEY_CUSTODY_KEY_ID."
+            f"{_CUSTODY_KEY_ID_ENV}."
         )
 
+    if first_wrapped is not None:
+        # @fail-closed(mcp-custody-root): prove this server's root can unwrap an existing
+        # active wrapped key before serving or writing, so a different root with the same
+        # key ID cannot split the store.
+        probe_subject, probe_envelope = first_wrapped
+        try:
+            unwrapped = custodian.unwrap(
+                tenant=tenant,
+                subject=probe_subject,
+                envelope=probe_envelope,
+            )
+            if not isinstance(unwrapped, (bytes, bytearray)) or not unwrapped:
+                raise ValueError("unwrapped DEK is empty")
+        except Exception:
+            raise CustodyRootMismatchError(
+                f"Wrong custody root for this store (tenant {tenant!r}, key ID {configured_key_id!r}): "
+                f"this server's {_CUSTODY_ROOT_ENV} cannot unwrap an existing key in the store. "
+                f"Configure every tool with the same {_CUSTODY_ROOT_ENV}."
+            ) from None
 
-def _read_active_key_envelopes(path: Path, tenant: str) -> list[bytes]:
-    query = "SELECT dek FROM keys WHERE tenant=? AND state='active' AND dek IS NOT NULL"
+
+def _read_active_key_envelopes(path: Path, tenant: str) -> list[tuple[str, bytes]]:
+    query = (
+        "SELECT subject, dek FROM keys "
+        "WHERE tenant=? AND state='active' AND dek IS NOT NULL "
+        "ORDER BY subject"
+    )
     conn: sqlite3.Connection | None = None
     try:
         try:
@@ -596,7 +728,7 @@ def _read_active_key_envelopes(path: Path, tenant: str) -> list[bytes]:
                     raise
             else:
                 raise
-        return [bytes(row[0]) for row in rows]
+        return [(str(row[0]), bytes(row[1])) for row in rows]
     finally:
         if conn is not None:
             conn.close()
@@ -604,13 +736,13 @@ def _read_active_key_envelopes(path: Path, tenant: str) -> list[bytes]:
 
 def _validate_store_custody_open(store, tenant: str, custodian: KeyCustodian) -> None:
     # @fail-closed(mcp-custody-key-id): refuse to serve or write when active wrapped
-    # envelopes in this tenant belong to a different custody key ID.
+    # envelopes in this tenant belong to a different custody key ID or root.
     envelopes = [
-        row["dek"]
+        (row["subject"], row["dek"])
         for row in store.iter_keys(tenant)
         if row["state"] == "active" and row["dek"] is not None
     ]
-    _check_wrapped_key_ids(tenant, envelopes, custodian)
+    _check_wrapped_keys(tenant, envelopes, custodian)
 
 
 def _validate_store_custody_path(
@@ -621,7 +753,7 @@ def _validate_store_custody_path(
     path = Path(db_path)
     if not path.is_file() or path.stat().st_size == 0:
         return
-    _check_wrapped_key_ids(tenant, _read_active_key_envelopes(path, tenant), custodian)
+    _check_wrapped_keys(tenant, _read_active_key_envelopes(path, tenant), custodian)
 
 
 def _configured_db_path() -> str | Path:
@@ -661,7 +793,7 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     created_db = db is None
     if db is None:
         db_path = _configured_db_path()
-        custodian = custodian_from_env()
+        custodian = _custodian_from_env()
         _validate_store_custody_path(db_path, tenant, custodian)
         db = _configured_client(tenant, db_path, key_custodian=custodian)()
     try:
@@ -683,7 +815,7 @@ def _build_stdio_server():
     tenant = os.environ.get("HEARTWOOD_TENANT", "tenant:default")
     principal = _bound_principal(tenant, None)
     db_path = _configured_db_path()
-    custodian = custodian_from_env()
+    custodian = _custodian_from_env()
     _validate_store_custody_path(db_path, tenant, custodian)
     open_client = _configured_client(tenant, db_path, key_custodian=custodian)
     lock = Lock()
@@ -703,7 +835,7 @@ def _build_stdio_server():
                         backend = MemoryToolBackend(db, principal=principal)
                         api = MCPMemoryAPI(db, backend)
                         cleanup.pop_all()
-                except CustodyKeyIdMismatchError as exc:
+                except CustodyConfigError as exc:
                     failed = True
                     failure_message = str(exc)
                     print(f"[heartwood-mcp] {exc}", file=sys.stderr)
@@ -888,7 +1020,12 @@ def _register_server(name: str, principal: Principal, get_api: Callable[[], MCPM
 
 
 def main():  # pragma: no cover
-    _build_stdio_server().run()
+    try:
+        server = _build_stdio_server()
+    except CustodyConfigError as exc:
+        print(f"[heartwood-mcp] {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    server.run()
 
 
 if __name__ == "__main__":  # pragma: no cover
