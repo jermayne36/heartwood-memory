@@ -11,6 +11,7 @@ from pathlib import Path
 from .anchors import LocalFileAnchorSink, verify_chain_against_anchors
 from .audit_bundle import export_audit_bundle, verify_audit_bundle
 from .client import Heartwood
+from .connect.anchor import anchor_fingerprint_for_store
 from .importers.edges import import_edges
 from .importers.markdown import dev_models, import_markdown_corpus
 from .key_custody import LocalKmsCustodian, root_to_b64
@@ -334,6 +335,16 @@ def cmd_strict_preflight(args: argparse.Namespace) -> dict:
         db.close()
 
 
+def cmd_anchor_fingerprint(args: argparse.Namespace) -> dict:
+    return anchor_fingerprint_for_store(
+        args.db,
+        args.anchors,
+        key_id=args.key_id,
+        anchor_sink_id=args.anchor_sink_id,
+        init_store=not args.no_init,
+    )
+
+
 def cmd_verify_audit(args: argparse.Namespace) -> dict:
     roots = (
         args.anchor_root_fingerprint
@@ -636,6 +647,13 @@ def _token(args: argparse.Namespace) -> str | None:
 def write_output(args: argparse.Namespace, payload: dict) -> None:
     if payload is None:
         return
+    if getattr(args, "raw", False) and "verification_root_fingerprint" in payload:
+        raw_line = str(payload["verification_root_fingerprint"])
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(raw_line + "\n", encoding="utf-8")
+        print(raw_line)
+        return
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         output_payload = (
@@ -873,6 +891,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     strict.add_argument("--index", default="numpy", choices=("numpy", "auto", "sqlite-vec"))
     strict.add_argument("--output", type=Path)
     strict.set_defaults(handler=cmd_strict_preflight)
+
+    anchor_fp = subparsers.add_parser(
+        "anchor-fingerprint",
+        aliases=("anchor-root-fingerprint",),
+        help=(
+            "Print the non-secret verification-root fingerprint for a store and local "
+            "audit-anchor path (never prints the custody root or signing private key)."
+        ),
+    )
+    anchor_fp.add_argument(
+        "--db", type=Path, required=True, help="Target Heartwood SQLite database."
+    )
+    anchor_fp.add_argument(
+        "--anchors",
+        type=Path,
+        help="Local AnchorSink JSONL path (defaults to HEARTWOOD_ANCHOR_PATH or audit-anchors.jsonl beside --db).",
+    )
+    anchor_fp.add_argument(
+        "--key-id",
+        help="Custody key ID (defaults to HEARTWOOD_KEY_CUSTODY_KEY_ID, or env-root on stores without wrapped keys).",
+    )
+    anchor_fp.add_argument(
+        "--anchor-sink-id",
+        help="Stable sink identity; defaults to a digest of the resolved local path.",
+    )
+    anchor_fp.add_argument(
+        "--no-init",
+        action="store_true",
+        help="Refuse instead of initializing chain_id when the database does not exist yet.",
+    )
+    anchor_fp.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print only the sha256:<64 hex> fingerprint line instead of JSON.",
+    )
+    anchor_fp.add_argument("--output", type=Path)
+    anchor_fp.set_defaults(handler=cmd_anchor_fingerprint)
 
     verify_audit = subparsers.add_parser(
         "verify-audit",

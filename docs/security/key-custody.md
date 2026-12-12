@@ -84,11 +84,25 @@ echoing `HEARTWOOD_KEY_CUSTODY_ROOT_B64`:
   start and instructs launching the tool from a new terminal after the variable
   is exported.
 - **Invalid base64 or wrong length:** values that are not valid base64/base64url
-  or that decode to fewer than 32 bytes are refused with a specific message.
+  (including values wrapped in surrounding quotes or ending in a CR/LF line break
+  or whitespace—the error explicitly instructs removing quotes / trailing line
+  breaks without echoing the value) or that decode to fewer than 32 bytes are
+  refused with a specific message.
 - **Wrong key ID or wrong custody root:** when active wrapped keys already exist
   for the tenant, the server verifies the key ID matches and test-unwraps one
   existing active key with the configured root. A different key ID or a
   different root under the same key ID refuses to start and writes nothing.
+
+To derive the non-secret `HEARTWOOD_ANCHOR_ROOT_FINGERPRINT` required for
+signed recall/erasure receipts and `heartwood verify-audit` without exposing the
+custody root or signing private key, run:
+
+```bash
+heartwood anchor-fingerprint \
+  --db /absolute/path/to/heartwood.db \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --key-id local-root-v1
+```
 
 ## Python API
 

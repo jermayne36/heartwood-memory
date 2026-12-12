@@ -2,8 +2,9 @@
 
 For tools on different machines, use [a remote gateway](team-gateway.md).
 
-Install Heartwood in a persistent Python environment, then preview the config
-changes for installed tools:
+Install Heartwood in a persistent Python environment, export your existing
+custody root (`HEARTWOOD_KEY_CUSTODY_ROOT_B64`), then preview and apply the
+config changes for installed tools:
 
 ```sh
 heartwood connect --db /absolute/path/to/shared.sqlite --tenant tenant:my-project --key-id local-root-v1
@@ -16,6 +17,41 @@ planning, and the dry-run preview shows the final `HEARTWOOD_TENANT` value.
 omitted, `connect` reads `HEARTWOOD_KEY_CUSTODY_KEY_ID` from the current shell
 and refuses to guess when neither is set. Key IDs reject `$`, `{`, and `}` so
 variable-expansion placeholders cannot be placed in the non-secret key ID field.
+
+Every generated local entry also sets two non-secret audit-anchor variables so
+`recall` emits signed `heartwood.recall-receipt.v2` receipts after a standard
+install instead of `receipt: null`:
+
+- `HEARTWOOD_ANCHOR_PATH`: absolute path to the local anchor JSONL file. Pass
+  `--anchors /absolute/path/to/audit-anchors.jsonl` (or set
+  `HEARTWOOD_ANCHOR_PATH`) to choose a custom location; otherwise `connect`
+  defaults to `audit-anchors.jsonl` beside `--db`.
+- `HEARTWOOD_ANCHOR_ROOT_FINGERPRINT`: the `sha256:<64 hex>` fingerprint
+  derived from the custody root, custody key ID, the store's `chain_id`, and
+  the resolved anchor path. It is not secret, and it changes if any of those
+  inputs change.
+
+When `--anchor-root-fingerprint` is omitted, `connect` uses the same derivation
+behind `heartwood anchor-fingerprint` with `HEARTWOOD_KEY_CUSTODY_ROOT_B64` in
+memory. During a dry run on a brand-new database path, no file is created and
+the preview notes that `--write` will initialize the store's `chain_id` and
+compute the fingerprint; on an existing store, dry run reads `chain_id`
+read-only and previews the exact fingerprint. To run `connect` in a shell that
+does not hold `HEARTWOOD_KEY_CUSTODY_ROOT_B64`, compute the fingerprint first
+with `heartwood anchor-fingerprint` and pass `--anchor-root-fingerprint`:
+
+```sh
+FINGERPRINT="$(heartwood anchor-fingerprint \
+  --db /absolute/path/to/shared.sqlite \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --key-id local-root-v1 --raw)"
+
+heartwood connect \
+  --db /absolute/path/to/shared.sqlite \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --anchor-root-fingerprint "$FINGERPRINT" \
+  --tenant tenant:my-project --key-id local-root-v1 --write
+```
 
 `--tools all` is the default. Select tools with comma-separated names, for
 example `--tools claude-code,codex,gemini` (`vscode` is accepted as an alias
@@ -32,15 +68,21 @@ return `created_by`. This is attribution among trusted local processes, not
 authentication between people who share a custody root. Keep the store on one
 host's local disk, outside Git.
 
-## Credentials and changes
+## Credentials, receipts, and changes
 
 Supply the **existing** `HEARTWOOD_KEY_CUSTODY_ROOT_B64` through your secret
-manager when launching each tool. Connect never opens the store or reads the
-root. Configs contain only the tool's variable reference for the root; Codex
-uses `env_vars` to forward `HEARTWOOD_KEY_CUSTODY_ROOT_B64`. Every generated
-entry sets `HEARTWOOD_KEY_CUSTODY_KEY_ID` literally (it is not secret) so tools
-that filter their environment—such as Codex—always pass the same key ID. At
-startup (and before lazy initialization or writes), the MCP server validates
+manager when launching each tool. Connect never prints the custody root or any
+derived signing private key and never writes the custody root to any config
+file; when `--anchor-root-fingerprint` is passed explicitly, connect neither
+reads `HEARTWOOD_KEY_CUSTODY_ROOT_B64` nor opens the store. Configs contain
+only the tool's variable reference for the root; Codex lists
+`HEARTWOOD_KEY_CUSTODY_ROOT_B64`, `HEARTWOOD_ANCHOR_PATH`, and
+`HEARTWOOD_ANCHOR_ROOT_FINGERPRINT` in `env_vars` and sets the non-secret
+`HEARTWOOD_KEY_CUSTODY_KEY_ID`, `HEARTWOOD_ANCHOR_PATH`, and
+`HEARTWOOD_ANCHOR_ROOT_FINGERPRINT` values literally in
+`[mcp_servers.heartwood.env]` so tools that filter their environment always
+pass the same custody key ID and anchor pin. At startup (and before lazy
+initialization or writes), the MCP server validates
 `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and checks active wrapped envelopes for its
 tenant. It refuses to start—and writes nothing—when:
 
@@ -49,14 +91,44 @@ tenant. It refuses to start—and writes nothing—when:
 - `HEARTWOOD_KEY_CUSTODY_ROOT_B64` looks like an unexpanded `${...}` or
   `{env:...}` variable reference (start the tool from a new terminal after the
   variable is exported);
-- `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is not valid base64/base64url or decodes to
-  fewer than 32 bytes;
+- `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is not valid base64/base64url (including
+  surrounding quotes or a trailing CR/LF/whitespace, which the error calls out
+  without echoing the value) or decodes to fewer than 32 bytes;
 - the store holds active wrapped envelopes under a different key ID, or the
   configured root cannot unwrap an existing active wrapped key (even when the
   key ID matches).
 
 None of these errors echo the custody root value; see the [custody
 guide](../security/key-custody.md).
+
+### When recall receipts appear and how to verify
+
+Signed `heartwood.recall-receipt.v2` receipts appear on every `recall` call
+once the server has both durable signing custody
+(`HEARTWOOD_KEY_CUSTODY_ROOT_B64` + `HEARTWOOD_KEY_CUSTODY_KEY_ID`) and an
+audit anchor (`HEARTWOOD_ANCHOR_PATH` + `HEARTWOOD_ANCHOR_ROOT_FINGERPRINT`).
+Without the anchor pair, recall still works on a raw or wrapped store, but
+returns `receipt: null` with `receipt_unavailable_reason: "no_durable_signing_root"`.
+If you move the store, move the anchor file, or change the custody root or key
+ID, recompute the fingerprint with `heartwood anchor-fingerprint` and update
+the configs.
+
+After a tool runs `remember` or `recall`, verify the hash chain and signed
+local anchor file:
+
+```sh
+heartwood verify-audit \
+  --db /absolute/path/to/shared.sqlite \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --anchor-root-fingerprint "$(heartwood anchor-fingerprint \
+    --db /absolute/path/to/shared.sqlite \
+    --anchors /absolute/path/to/audit-anchors.jsonl \
+    --key-id local-root-v1 --raw)"
+```
+
+A healthy store prints `"ok": true` and `"anchor_status": "healthy"` and exits
+`0`. See [Recall and erasure receipts](../api/provable-recall-and-erasure.md)
+for offline bundle and receipt verification.
 
 Codex marks Heartwood `required`, so Codex does not start when the Heartwood
 server cannot start; delete `required = true` from `[mcp_servers.heartwood]` to

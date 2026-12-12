@@ -41,6 +41,37 @@ server that opens it the same `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and
 `HEARTWOOD_KEY_CUSTODY_KEY_ID`, including read-only servers. Supply the root
 through your secret manager when launching the server.
 
+### Recall receipts and audit verification
+
+With only `HEARTWOOD_DB_PATH` and `HEARTWOOD_TENANT` (or with custody alone
+and no audit anchor), `recall` works normally but returns `receipt: null` with
+`receipt_unavailable_reason: "no_durable_signing_root"`. Signed
+`heartwood.recall-receipt.v2` receipts appear once the server has both durable
+custody (`HEARTWOOD_KEY_CUSTODY_ROOT_B64` + `HEARTWOOD_KEY_CUSTODY_KEY_ID`) and
+a pinned local audit anchor (`HEARTWOOD_ANCHOR_PATH` +
+`HEARTWOOD_ANCHOR_ROOT_FINGERPRINT`). `heartwood connect` configures both
+anchor variables automatically; for manual configs, print the non-secret
+fingerprint with:
+
+```bash
+heartwood anchor-fingerprint \
+  --db /absolute/path/to/heartwood.db \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --key-id local-root-v1
+```
+
+After running `remember` or `recall`, verify the audit chain and anchor file
+with:
+
+```bash
+heartwood verify-audit \
+  --db /absolute/path/to/heartwood.db \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --anchor-root-fingerprint sha256:<fingerprint>
+```
+
+A healthy store prints `"ok": true` and `"anchor_status": "healthy"`.
+
 The starter config names only the read-only subset (`recall`, `explain_recall`,
 `health`); see the next section to enable write or erasure tools. If the variable
 is omitted, the server still fails closed to the same subset.

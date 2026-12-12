@@ -28,11 +28,8 @@ HEARTWOOD_MCP_ALLOWED_TOOLS, e.g. HEARTWOOD_MCP_ALLOWED_TOOLS=recall,remember,fo
 """
 from __future__ import annotations
 
-import base64
-import binascii
 import inspect
 import os
-import re
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping
@@ -42,13 +39,18 @@ from threading import Lock
 from typing import Any
 
 from .. import __version__
-from ..anchors import LocalFileAnchorSink
+from ..anchors import AnchorConfigurationError, LocalFileAnchorSink
 from ..client import Heartwood
+from ..connect.anchor import (
+    CUSTODY_KEY_ID_ENV as _CUSTODY_KEY_ID_ENV,
+    CUSTODY_ROOT_ENV as _CUSTODY_ROOT_ENV,
+    CustodyConfigError,
+    strict_custodian_from_env,
+)
 from ..envelope import CLASSIFICATION_RANK
 from ..ergonomics import attr_pairs, list_value, normalize_tenant, policy_from, principal_from
 from ..key_custody import (
     KeyCustodian,
-    LocalKmsCustodian,
     RawKeyCustodian,
     envelope_key_id,
     is_wrapped_key,
@@ -493,18 +495,6 @@ class MCPMemoryAPI:
         ).handle(cmd)
 
 
-_CUSTODY_ROOT_ENV = "HEARTWOOD_KEY_CUSTODY_ROOT_B64"
-_CUSTODY_KEY_ID_ENV = "HEARTWOOD_KEY_CUSTODY_KEY_ID"
-_UNEXPANDED_ENV_REF_RE = re.compile(
-    r"(?:\$\{[^}]*\}|\{env:[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)"
-)
-_STRICT_BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]+={0,2}|[A-Za-z0-9_-]+={0,2})")
-
-
-class CustodyConfigError(ValueError):
-    """Raised when the MCP server's custody environment or store custody check fails."""
-
-
 class CustodyKeyIdMismatchError(CustodyConfigError):
     """Raised when a store holds wrapped DEKs under a key ID other than this server's."""
 
@@ -513,90 +503,12 @@ class CustodyRootMismatchError(CustodyConfigError):
     """Raised when a server's custody root cannot unwrap an existing wrapped DEK."""
 
 
-def _looks_like_unexpanded_env_ref(value: str) -> bool:
-    stripped = value.strip()
-    if not stripped:
-        return False
-    if "${" in stripped and "}" in stripped:
-        return True
-    if "{env:" in stripped and "}" in stripped:
-        return True
-    return bool(_UNEXPANDED_ENV_REF_RE.fullmatch(stripped))
-
-
 def _custodian_from_env(environ: Mapping[str, str] | None = None) -> KeyCustodian:
     """Resolve and strictly validate the MCP server's key custodian from env.
 
     Never echoes HEARTWOOD_KEY_CUSTODY_ROOT_B64 in any error message.
     """
-    env = os.environ if environ is None else environ
-    root_present = _CUSTODY_ROOT_ENV in env
-    raw_root = env.get(_CUSTODY_ROOT_ENV)
-    raw_key_id = env.get(_CUSTODY_KEY_ID_ENV)
-    key_id = raw_key_id.strip() if isinstance(raw_key_id, str) else ""
-
-    if raw_root is None or not raw_root.strip():
-        if key_id:
-            raise CustodyConfigError(
-                f"{_CUSTODY_ROOT_ENV} is missing, but {_CUSTODY_KEY_ID_ENV}={key_id!r} is set. "
-                f"Export {_CUSTODY_ROOT_ENV} (a 32-byte base64url key) and "
-                "start the tool from a new terminal after the variable is exported."
-            )
-        if root_present:
-            raise CustodyConfigError(
-                f"{_CUSTODY_ROOT_ENV} is missing (set to an empty value). "
-                f"Export {_CUSTODY_ROOT_ENV} (a 32-byte base64url key) and "
-                "start the tool from a new terminal after the variable is exported, "
-                "or unset it for an unwrapped raw-local store."
-            )
-        return RawKeyCustodian()
-
-    if _looks_like_unexpanded_env_ref(raw_root):
-        raise CustodyConfigError(
-            f"{_CUSTODY_ROOT_ENV} looks like an unexpanded ${{...}} variable reference "
-            "instead of a base64 key; start the tool from a new terminal after the variable is exported."
-        )
-
-    if not _STRICT_BASE64_RE.fullmatch(raw_root):
-        raise CustodyConfigError(
-            f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url. "
-            "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
-        )
-
-    if "=" in raw_root:
-        if len(raw_root) % 4 != 0:
-            raise CustodyConfigError(
-                f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url (invalid padding). "
-                "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
-            )
-        padded = raw_root
-    else:
-        if len(raw_root) % 4 == 1:
-            raise CustodyConfigError(
-                f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url. "
-                "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
-            )
-        padded = raw_root + "=" * ((4 - len(raw_root) % 4) % 4)
-
-    normalized = padded.replace("-", "+").replace("_", "/")
-    try:
-        decoded = base64.b64decode(normalized, validate=True)
-    except (binascii.Error, ValueError):
-        raise CustodyConfigError(
-            f"{_CUSTODY_ROOT_ENV} is not valid base64/base64url. "
-            "Provide a 32-byte base64url-encoded key (43 unpadded or 44 padded characters)."
-        ) from None
-
-    if len(decoded) < 32:
-        raise CustodyConfigError(
-            f"{_CUSTODY_ROOT_ENV} has the wrong length: it must decode to at least 32 bytes "
-            "(43 unpadded or 44 padded base64url characters for a 32-byte key)."
-        )
-
-    return LocalKmsCustodian(
-        root_key=decoded[:32],
-        key_id=key_id or "env-root",
-    )
+    return strict_custodian_from_env(environ, require_root=False)
 
 
 def _check_wrapped_keys(
@@ -839,6 +751,13 @@ def _build_stdio_server():
                     failed = True
                     failure_message = str(exc)
                     print(f"[heartwood-mcp] {exc}", file=sys.stderr)
+                except AnchorConfigurationError as exc:
+                    failed = True
+                    failure_message = (
+                        f"{exc}. Recompute HEARTWOOD_ANCHOR_ROOT_FINGERPRINT with "
+                        "'heartwood anchor-fingerprint --db <db> --anchors <anchors>'."
+                    )
+                    print(f"[heartwood-mcp] {failure_message}", file=sys.stderr)
                 except Exception as exc:
                     failed = True
                     print(f"[heartwood-mcp] initialization failed ({type(exc).__name__})", file=sys.stderr)

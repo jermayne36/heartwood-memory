@@ -99,7 +99,7 @@ def test_loopback_and_https_are_allowed(home, url):
     assert tomllib.loads((home / PATHS['codex']).read_text())['mcp_servers']['heartwood']['url'] == url
 
 
-@pytest.mark.parametrize('extra', [['--db', '/tmp/store'], ['--tenant', 'shared'], ['--key-id', 'sensitive-sentinel-ae31'], ['--project', '/tmp'], ['--check', '--write'], ['--token', 'sensitive-sentinel-ae31'], ['--write=sensitive-sentinel-ae31']])
+@pytest.mark.parametrize('extra', [['--db', '/tmp/store'], ['--tenant', 'shared'], ['--key-id', 'sensitive-sentinel-ae31'], ['--anchors', '/tmp/anchors.jsonl'], ['--anchor-root-fingerprint', 'sensitive-sentinel-ae31'], ['--project', '/tmp'], ['--check', '--write'], ['--token', 'sensitive-sentinel-ae31'], ['--write=sensitive-sentinel-ae31']])
 def test_incompatible_options_never_write_or_echo_unknown_values(home, capsys, extra):
     with pytest.raises(SystemExit) as error:
         main(['--remote', URL, '--write', *extra])
@@ -110,7 +110,13 @@ def test_incompatible_options_never_write_or_echo_unknown_values(home, capsys, e
 
 
 def test_presence_check_never_reads_token_values(home, monkeypatch, capsys):
-    forbidden = {*VARIABLES.values(), 'HEARTWOOD_KEY_CUSTODY_ROOT_B64', 'HEARTWOOD_KEY_CUSTODY_KEY_ID'}
+    forbidden = {
+        *VARIABLES.values(),
+        'HEARTWOOD_KEY_CUSTODY_ROOT_B64',
+        'HEARTWOOD_KEY_CUSTODY_KEY_ID',
+        'HEARTWOOD_ANCHOR_PATH',
+        'HEARTWOOD_ANCHOR_ROOT_FINGERPRINT',
+    }
 
     class KeysOnlySecrets(dict):
         def __getitem__(self, key):

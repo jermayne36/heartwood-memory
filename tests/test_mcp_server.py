@@ -290,15 +290,25 @@ def test_other_tenant_key_id_does_not_block_unrelated_tenant(tmp_path, monkeypat
 
 
 def test_connect_generated_claude_and_codex_configs_round_trip(tmp_path, monkeypatch):
-    """Claude-Code-style entry writes; Codex-style env_vars-only entry recalls the note."""
+    """Claude-Code-style entry writes; Codex-style env_vars+env entry recalls with v2 receipt & healthy audit."""
     real_home = os.environ.get("HOME")
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     (home / ".codex").mkdir(parents=True)
-    db_path = tmp_path / "memory.sqlite"
+    db_path = home / ".heartwood" / "memory.sqlite"
+    expected_anchor_path = (home / ".heartwood" / "audit-anchors.jsonl").resolve()
 
     monkeypatch.setenv("HOME", str(home))
-    for name in ("CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "HERMES_HOME", "HEARTWOOD_KEY_CUSTODY_KEY_ID"):
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", TEST_ROOT_B64)
+    for name in (
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "XDG_CONFIG_HOME",
+        "HERMES_HOME",
+        "HEARTWOOD_KEY_CUSTODY_KEY_ID",
+        "HEARTWOOD_ANCHOR_PATH",
+        "HEARTWOOD_ANCHOR_ROOT_FINGERPRINT",
+    ):
         monkeypatch.delenv(name, raising=False)
 
     connect_main([
@@ -314,9 +324,18 @@ def test_connect_generated_claude_and_codex_configs_round_trip(tmp_path, monkeyp
 
     assert claude_entry["env"]["HEARTWOOD_TENANT"] == "tenant:laptop"
     assert claude_entry["env"]["HEARTWOOD_KEY_CUSTODY_KEY_ID"] == KEY_ID
+    assert claude_entry["env"]["HEARTWOOD_ANCHOR_PATH"] == str(expected_anchor_path)
+    fingerprint = claude_entry["env"]["HEARTWOOD_ANCHOR_ROOT_FINGERPRINT"]
+    assert fingerprint.startswith("sha256:") and len(fingerprint) == 7 + 64
     assert codex_entry["env"]["HEARTWOOD_TENANT"] == "tenant:laptop"
     assert codex_entry["env"]["HEARTWOOD_KEY_CUSTODY_KEY_ID"] == KEY_ID
-    assert codex_entry["env_vars"] == ["HEARTWOOD_KEY_CUSTODY_ROOT_B64"]
+    assert codex_entry["env"]["HEARTWOOD_ANCHOR_PATH"] == str(expected_anchor_path)
+    assert codex_entry["env"]["HEARTWOOD_ANCHOR_ROOT_FINGERPRINT"] == fingerprint
+    assert codex_entry["env_vars"] == [
+        "HEARTWOOD_KEY_CUSTODY_ROOT_B64",
+        "HEARTWOOD_ANCHOR_PATH",
+        "HEARTWOOD_ANCHOR_ROOT_FINGERPRINT",
+    ]
 
     base_env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "SYSTEMROOT") if key in os.environ}
     if real_home is not None:
@@ -328,13 +347,14 @@ def test_connect_generated_claude_and_codex_configs_round_trip(tmp_path, monkeyp
     for k, v in claude_entry["env"].items():
         claude_env[k] = TEST_ROOT_B64 if v == "${HEARTWOOD_KEY_CUSTODY_ROOT_B64}" else v
 
-    # Simulate Codex launching MCP server: ONLY forwards env_vars from parent + literal [mcp_servers.heartwood.env].
-    # Explicitly do NOT place HEARTWOOD_KEY_CUSTODY_KEY_ID in the simulated parent environment.
+    # Simulate Codex launching MCP server: forwards present env_vars from parent, then overlays literal env.
+    # Explicitly do NOT place HEARTWOOD_KEY_CUSTODY_KEY_ID or anchor vars in the simulated parent environment.
     parent_secrets = {"HEARTWOOD_KEY_CUSTODY_ROOT_B64": TEST_ROOT_B64}
     codex_env = dict(base_env)
-    codex_env.update(codex_entry["env"])
     for var_name in codex_entry["env_vars"]:
-        codex_env[var_name] = parent_secrets[var_name]
+        if var_name in parent_secrets:
+            codex_env[var_name] = parent_secrets[var_name]
+    codex_env.update(codex_entry["env"])
 
     async def round_trip():
         claude_params = StdioServerParameters(
@@ -366,6 +386,10 @@ def test_connect_generated_claude_and_codex_configs_round_trip(tmp_path, monkeyp
                 assert not recalled.isError
                 rec_payload = json.loads(recalled.content[0].text)
                 assert rec_payload["result_count"] == 1
+                assert rec_payload["receipt_unavailable_reason"] is None
+                assert rec_payload["receipt"] is not None
+                assert rec_payload["receipt"]["schema"] == "heartwood.recall-receipt.v2"
+                assert rec_payload["receipt"]["signing"]["verification_root_fingerprint"] == fingerprint
                 hit = rec_payload["results"][0]
                 assert "Cross-tool handoff note from Claude Code." in hit["content"]
                 assert hit["created_by"] == "agent:claude-code"
@@ -373,6 +397,28 @@ def test_connect_generated_claude_and_codex_configs_round_trip(tmp_path, monkeyp
 
     asyncio.run(round_trip())
     assert _stored_key_ids(db_path) == [("repo:laptop", KEY_ID)]
+    assert expected_anchor_path.is_file()
+
+    verify = subprocess.run(
+        [
+            sys.executable, "-m", "heartwood.entrypoint", "verify-audit",
+            "--db", str(db_path),
+            "--anchors", str(expected_anchor_path),
+            "--anchor-root-fingerprint", fingerprint,
+        ],
+        env=base_env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert verify.returncode == 0, verify.stderr
+    audit_status = json.loads(verify.stdout)
+    assert audit_status["ok"] is True
+    assert audit_status["anchor_status"] == "healthy"
+    assert audit_status["chain_ok"] is True
+    assert audit_status["anchors_ok"] is True
+    assert audit_status["anchor_fresh"] is True
+    assert audit_status["sink_healthy"] is True
 
 
 def _clean_env(extra: dict[str, str]) -> dict[str, str]:
@@ -609,6 +655,10 @@ def test_stdio_lazy_init_refuses_health_on_custody_mismatch(
         (
             "${SECRET_SENTINEL_UNEXPANDED_VAR_THAT_EXCEEDS_44_CHARS_LONG}",
             "SECRET_SENTINEL_UNEXPANDED_VAR_THAT_EXCEEDS_44_CHARS_LONG",
+        ),
+        (
+            "$env:HEARTWOOD_KEY_CUSTODY_ROOT_B64",
+            "$env:HEARTWOOD_KEY_CUSTODY_ROOT_B64",
         ),
     ],
 )
@@ -859,3 +909,68 @@ def test_other_tenant_different_root_same_key_id_does_not_block_unrelated_tenant
     monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", TEST_ROOT_B64)
     monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
     assert _build_stdio_server() is not None
+
+
+@pytest.mark.parametrize(
+    ("bad_root", "expected_phrases"),
+    [
+        (f'"{TEST_ROOT_B64}"', ("remove the quotes", "quotes")),
+        (f"'{TEST_ROOT_B64}'", ("remove the quotes", "quotes")),
+        (f"{TEST_ROOT_B64}\r\n", ("remove the trailing line break", "line break")),
+        (f"{TEST_ROOT_B64}\n", ("remove the trailing line break", "line break")),
+        (f"{TEST_ROOT_B64}\r", ("remove the trailing line break", "line break")),
+        (f" {TEST_ROOT_B64} ", ("whitespace",)),
+        (f'"{TEST_ROOT_B64}"\r\n', ("quotes", "trailing line break")),
+    ],
+    ids=[
+        "double-quoted",
+        "single-quoted",
+        "trailing-crlf",
+        "trailing-lf",
+        "trailing-cr",
+        "surrounding-spaces",
+        "quoted-with-crlf",
+    ],
+)
+def test_custody_root_quotes_and_trailing_linebreak_give_actionable_error_without_echo(
+    tmp_path, monkeypatch, bad_root, expected_phrases
+):
+    """@positive-control(mcp-custody-root-quotes-crlf): fails on 0e6663a5, passes on head."""
+    db_path = tmp_path / "memory.sqlite"
+    monkeypatch.setenv("HEARTWOOD_DB_PATH", str(db_path))
+    monkeypatch.setenv("HEARTWOOD_TENANT", TENANT)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_ROOT_B64", bad_root)
+    monkeypatch.setenv("HEARTWOOD_KEY_CUSTODY_KEY_ID", KEY_ID)
+
+    for entry in (_build_stdio_server, build_server):
+        with pytest.raises(ValueError) as exc_info:
+            entry()
+        msg = str(exc_info.value)
+        assert "HEARTWOOD_KEY_CUSTODY_ROOT_B64" in msg
+        assert "base64" in msg.lower()
+        for phrase in expected_phrases:
+            assert phrase in msg.lower()
+        assert TEST_ROOT_B64 not in msg
+        assert bad_root not in msg
+
+    done = subprocess.run(
+        [sys.executable, "-m", "heartwood.adapters.mcp_server"],
+        env=_clean_env({
+            "HEARTWOOD_DB_PATH": str(db_path),
+            "HEARTWOOD_TENANT": TENANT,
+            "HEARTWOOD_KEY_CUSTODY_ROOT_B64": bad_root,
+            "HEARTWOOD_KEY_CUSTODY_KEY_ID": KEY_ID,
+        }),
+        input="",
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert done.returncode == 1
+    assert len(done.stderr.strip().splitlines()) == 1
+    for phrase in expected_phrases:
+        assert phrase in done.stderr.lower()
+    assert TEST_ROOT_B64 not in done.stderr
+    assert bad_root not in done.stderr
+    assert not db_path.exists()
+

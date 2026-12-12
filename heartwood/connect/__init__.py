@@ -1,9 +1,10 @@
-"""Connect installed local MCP harnesses to one store without opening that store."""
+"""Connect installed local MCP harnesses to one store with custody and audit-anchor settings."""
 from __future__ import annotations
 
 import argparse
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -17,8 +18,11 @@ from .remote import COPILOT_DOCS, VARIABLES, entry as remote_entry, validate_url
 
 TOOLS = ('claude-code', 'codex', 'cursor', 'copilot', 'gemini', 'opencode', 'hermes')
 ALIASES = {'vscode': 'copilot'}
-ROOT_VARIABLE = 'HEARTWOOD_KEY_CUSTODY_ROOT_B64'  # A name only; never looked up.
+ROOT_VARIABLE = 'HEARTWOOD_KEY_CUSTODY_ROOT_B64'  # Never written to configs or printed.
 KEY_ID_VARIABLE = 'HEARTWOOD_KEY_CUSTODY_KEY_ID'  # Non-secret ID; read only in local mode.
+ANCHOR_PATH_VARIABLE = 'HEARTWOOD_ANCHOR_PATH'  # Non-secret absolute path to local anchor sink.
+ANCHOR_FINGERPRINT_VARIABLE = 'HEARTWOOD_ANCHOR_ROOT_FINGERPRINT'  # Non-secret sha256 fingerprint.
+_PENDING_ANCHOR_FINGERPRINT = '<derived on --write after initializing store chain_id>'
 VSCODE_MCP_DOCS = 'https://code.visualstudio.com/docs/agents/reference/mcp-configuration'
 COPILOT_NOTE = 'Copilot CLI / VS Code Copilot harness (not legacy VS Code profile mcp.json)'
 DOCS = {
@@ -135,19 +139,47 @@ def _opencode_major() -> int:
     return major
 
 
-def _entry(tool: str, db: Path, tenant: str, key_id: str, *, project: Path | None) -> tuple[dict, str, str]:
+def _resolve_anchor_path(explicit: Path | str | None, resolved_db: Path) -> Path:
+    from .anchor import default_anchor_path, validate_anchor_path
+
+    raw: Path | str | None = explicit
+    if raw is None:
+        env_anchor = os.environ.get(ANCHOR_PATH_VARIABLE)
+        raw = env_anchor if env_anchor and env_anchor.strip() else default_anchor_path(resolved_db)
+    try:
+        return validate_anchor_path(raw, resolved_db, require_absolute=True)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _entry(
+    tool: str,
+    db: Path,
+    tenant: str,
+    key_id: str,
+    anchor_path: Path,
+    anchor_fingerprint: str,
+    *,
+    project: Path | None,
+) -> tuple[dict, str, str]:
     tool = ALIASES.get(tool, tool)
     env = {
         'HEARTWOOD_DB_PATH': str(db),
         'HEARTWOOD_TENANT': tenant,
         KEY_ID_VARIABLE: key_id,
+        ANCHOR_PATH_VARIABLE: str(anchor_path),
+        ANCHOR_FINGERPRINT_VARIABLE: anchor_fingerprint,
         'HEARTWOOD_MCP_PRINCIPAL_ID': f'agent:{tool}',
         'HEARTWOOD_MCP_ALLOWED_TOOLS': 'recall,remember,health',
     }
     entry = {'command': sys.executable, 'args': ['-m', 'heartwood.adapters.mcp_server'], 'env': env}
     mode, note = 'write', ''
     if tool == 'codex':
-        entry['env_vars'] = [ROOT_VARIABLE]
+        entry['env_vars'] = [
+            ROOT_VARIABLE,
+            ANCHOR_PATH_VARIABLE,
+            ANCHOR_FINGERPRINT_VARIABLE,
+        ]
         entry['required'] = True
         entry['startup_timeout_sec'] = 60
     else:
@@ -195,7 +227,10 @@ def plan(
     project: Path | None,
     *,
     key_id: str | None = None,
+    anchor_path: Path | None = None,
+    anchor_root_fingerprint: str | None = None,
     remote: str | None = None,
+    _allow_pending_fingerprint: bool = False,
 ) -> Plan:
     tool = ALIASES.get(tool, tool)
     path = _location(tool, home, project)
@@ -211,9 +246,51 @@ def plan(
                 entry['enabled'] = True
             note = f'opencode v{major} schema'
     else:
+        from .anchor import (
+            anchor_fingerprint_for_store,
+            normalize_anchor_fingerprint,
+            validate_db_path,
+        )
+
+        if db is None:
+            raise ConfigError('--db must be an absolute local file path')
+        try:
+            resolved_db = validate_db_path(db, require_absolute=True)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
         normalized_tenant = _normalize_tenant(tenant)
         normalized_key_id = _normalize_key_id(key_id)
-        entry, mode, note = _entry(tool, db, normalized_tenant, normalized_key_id, project=project)
+        resolved_anchor = _resolve_anchor_path(anchor_path, resolved_db)
+        if anchor_root_fingerprint is not None:
+            if _allow_pending_fingerprint and anchor_root_fingerprint == _PENDING_ANCHOR_FINGERPRINT:
+                fingerprint = _PENDING_ANCHOR_FINGERPRINT
+            else:
+                try:
+                    fingerprint = normalize_anchor_fingerprint(anchor_root_fingerprint)
+                except ValueError as exc:
+                    raise ConfigError(str(exc)) from exc
+        else:
+            try:
+                derived = anchor_fingerprint_for_store(
+                    resolved_db,
+                    resolved_anchor,
+                    key_id=normalized_key_id,
+                    init_store=False,
+                    require_absolute_db=True,
+                    require_absolute_anchor=True,
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+            fingerprint = derived['verification_root_fingerprint']
+        entry, mode, note = _entry(
+            tool,
+            resolved_db,
+            normalized_tenant,
+            normalized_key_id,
+            resolved_anchor,
+            fingerprint,
+            project=project,
+        )
     if tool == 'codex':
         after = merge_toml(before, entry)
     elif tool == 'hermes':
@@ -292,6 +369,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         '--key-id',
         help=f'Custody key ID written to every local config (falls back to {KEY_ID_VARIABLE}; required in local mode).',
     )
+    parser.add_argument(
+        '--anchors',
+        type=Path,
+        metavar='PATH',
+        help=f'Absolute path to the local audit-anchor JSONL file (falls back to {ANCHOR_PATH_VARIABLE}, or audit-anchors.jsonl beside --db).',
+    )
+    parser.add_argument(
+        '--anchor-root-fingerprint',
+        metavar='FINGERPRINT',
+        help='Pinned sha256:<64 hex> anchor verification-root fingerprint. When omitted, connect derives it using the anchor-fingerprint helper and HEARTWOOD_KEY_CUSTODY_ROOT_B64.',
+    )
     parser.add_argument('--project', type=Path, metavar='DIR', help='Write project-scoped configs under this directory where supported.')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--write', action='store_true', help='Apply planned changes (default is dry run).')
@@ -352,26 +440,73 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     tenant: str | None = None
     key_id: str | None = None
+    resolved_db: Path | None = None
+    resolved_anchor: Path | None = None
+    anchor_fingerprint: str | None = None
+    pending_init = False
     if args.remote is not None:
         try:
             args.remote = validate_url(args.remote)
         except ConfigError as exc:
             parser.error(str(exc))
-        if args.project or args.tenant is not None or args.key_id is not None:
-            parser.error('--remote uses user config only; --project, --tenant, and --key-id are not supported')
+        if (
+            args.project
+            or args.tenant is not None
+            or args.key_id is not None
+            or args.anchors is not None
+            or args.anchor_root_fingerprint is not None
+        ):
+            parser.error(
+                '--remote uses user config only; --project, --tenant, --key-id, '
+                '--anchors, and --anchor-root-fingerprint are not supported'
+            )
     else:
+        from .anchor import (
+            CustodyConfigError,
+            StoreNotInitializedError,
+            anchor_fingerprint_for_store,
+            normalize_anchor_fingerprint,
+            validate_db_path,
+        )
+
         if args.check:
             parser.error('--check requires --remote')
-        if not args.db.is_absolute() or args.db == Path(':memory:'):
-            parser.error('--db must be an absolute local file path')
-        if args.db.is_dir():
-            parser.error('provide a database file path and a nonempty tenant')
         try:
+            resolved_db = validate_db_path(args.db, require_absolute=True)
             tenant = _normalize_tenant(args.tenant)
             raw_key_id = args.key_id if args.key_id is not None else os.environ.get(KEY_ID_VARIABLE)
             key_id = _normalize_key_id(raw_key_id)
-        except ConfigError as exc:
+            resolved_anchor = _resolve_anchor_path(args.anchors, resolved_db)
+        except (ConfigError, ValueError) as exc:
             parser.error(str(exc))
+        if args.anchor_root_fingerprint is not None:
+            try:
+                anchor_fingerprint = normalize_anchor_fingerprint(args.anchor_root_fingerprint)
+            except ValueError as exc:
+                parser.error(str(exc))
+        else:
+            try:
+                derived = anchor_fingerprint_for_store(
+                    resolved_db,
+                    resolved_anchor,
+                    key_id=key_id,
+                    init_store=False,
+                    require_absolute_db=True,
+                    require_absolute_anchor=True,
+                )
+                anchor_fingerprint = derived['verification_root_fingerprint']
+            except StoreNotInitializedError:
+                anchor_fingerprint = _PENDING_ANCHOR_FINGERPRINT
+                pending_init = True
+            except CustodyConfigError as exc:
+                parser.error(
+                    f'{exc} To configure without exporting {ROOT_VARIABLE} in this shell, run '
+                    f"'heartwood anchor-fingerprint --db {shlex.quote(str(resolved_db))} "
+                    f"--anchors {shlex.quote(str(resolved_anchor))} "
+                    f"--key-id {shlex.quote(key_id)} --raw' and pass --anchor-root-fingerprint."
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
     project = args.project.resolve() if args.project else None
     if project and not project.is_dir():
         parser.error('--project must be an existing directory')
@@ -386,6 +521,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f'Normalized --tenant {args.tenant.strip()!r} to {tenant!r}.')
     home = Path.home()
     environment_keys = set(os.environ.keys()) if args.check else set()
+    detected_tools: list[str] = []
     plans = []
     failed = False
     for tool in tools:
@@ -398,8 +534,20 @@ def main(argv: list[str] | None = None) -> None:
         if args.check:
             failed = not _check(tool, home, args.remote, environment_keys) or failed
             continue
+        detected_tools.append(tool)
         try:
-            item = plan(tool, args.db.resolve() if args.db else None, tenant, home, project, key_id=key_id, remote=args.remote)
+            item = plan(
+                tool,
+                resolved_db,
+                tenant,
+                home,
+                project,
+                key_id=key_id,
+                anchor_path=resolved_anchor,
+                anchor_root_fingerprint=anchor_fingerprint,
+                remote=args.remote,
+                _allow_pending_fingerprint=pending_init,
+            )
             plans.append(item)
         except (ConfigError, OSError, UnicodeError) as exc:
             # Parser exception details can contain private config contents.
@@ -411,6 +559,45 @@ def main(argv: list[str] | None = None) -> None:
         if failed:
             raise SystemExit(1)
         return
+    if args.write and not failed and pending_init and plans:
+        from .anchor import CustodyConfigError, anchor_fingerprint_for_store
+
+        try:
+            derived = anchor_fingerprint_for_store(
+                resolved_db,
+                resolved_anchor,
+                key_id=key_id,
+                init_store=True,
+                require_absolute_db=True,
+                require_absolute_anchor=True,
+            )
+            anchor_fingerprint = derived['verification_root_fingerprint']
+            pending_init = False
+        except (CustodyConfigError, ValueError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, (CustodyConfigError, ValueError)) else type(exc).__name__
+            print(f'Cannot initialize store anchor fingerprint ({reason}); no configs written.', file=sys.stderr)
+            raise SystemExit(1) from exc
+        rebuilt = []
+        for tool in detected_tools:
+            try:
+                rebuilt.append(
+                    plan(
+                        tool,
+                        resolved_db,
+                        tenant,
+                        home,
+                        project,
+                        key_id=key_id,
+                        anchor_path=resolved_anchor,
+                        anchor_root_fingerprint=anchor_fingerprint,
+                        remote=None,
+                    )
+                )
+            except (ConfigError, OSError, UnicodeError) as exc:
+                reason = str(exc) if isinstance(exc, ConfigError) else type(exc).__name__
+                print(f'{tool}: cannot plan config ({reason}); existing config preserved', file=sys.stderr)
+                failed = True
+        plans = rebuilt
     if failed:
         print('No files written. Resolve conflicting or invalid configs before retrying.', file=sys.stderr)
     for item in plans:
@@ -432,6 +619,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.remote:
             print('Dry run. Use --write to apply. Supply each tool\'s named variable at launch through your secret manager; connect never reads its value.')
         else:
-            print('Dry run. Use --write to apply. Supply the existing custody root to each tool at launch; connect never reads it.')
+            if pending_init:
+                print('Store does not exist yet; --write will initialize its chain_id and derive HEARTWOOD_ANCHOR_ROOT_FINGERPRINT.')
+            print('Dry run. Use --write to apply. Supply the existing custody root to each tool at launch; connect never writes the custody root to configs.')
     if failed:
         raise SystemExit(1)

@@ -1,4 +1,4 @@
-# Provable recall and erasure receipts
+# Recall and erasure receipts
 
 Heartwood can emit portable, signed receipts when the instance has both durable
 signing custody and an audit anchor sink. Receipt verification is offline: it
@@ -70,7 +70,33 @@ Consequently, JSON null and the literal string `"None"` collide in v1 producer
 payload bytes. A typed canonical producer payload requires a future version; v1
 bytes cannot be changed compatibly.
 
-## Offline commands
+## Commands
+
+Derive the non-secret anchor root fingerprint for a store and local anchor file
+(uses `HEARTWOOD_KEY_CUSTODY_ROOT_B64` in memory and never prints the custody
+root or signing private key):
+
+```bash
+heartwood anchor-fingerprint \
+  --db ./heartwood.db \
+  --anchors ./audit-anchors.jsonl \
+  --key-id local-root-v1
+```
+
+Pass `--raw` to print only the `sha256:<64 hex>` fingerprint line. The
+fingerprint depends on the custody root, custody key ID, store `chain_id`, and
+resolved anchor path; recompute it if any of those change.
+
+Check the live store's hash chain against its signed local anchor file:
+
+```bash
+heartwood verify-audit \
+  --db ./heartwood.db \
+  --anchors ./audit-anchors.jsonl \
+  --anchor-root-fingerprint sha256:<externally-pinned-root>
+```
+
+Offline bundle and receipt commands:
 
 ```bash
 heartwood export-principal-keys --db ./heartwood.db --tenant tenant:acme
