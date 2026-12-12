@@ -2,6 +2,17 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
+## [Unreleased]
+
+### Added
+- `heartwood connect` now supports the `antigravity` target (alias `agy`) for the Antigravity CLI, detected by the `agy` binary on `PATH`. It writes `~/.gemini/config/mcp_config.json` (symlinked from `~/.gemini/antigravity/mcp_config.json`) in `mcpServers` format with `disabled: false`, `HEARTWOOD_MCP_PRINCIPAL_ID=agent:antigravity`, and the same tenant, custody key ID, and audit-anchor settings as the other local targets while keeping `HEARTWOOD_KEY_CUSTODY_ROOT_B64` out of the config file (inherited from the launching shell). The existing `gemini` target (`~/.gemini/settings.json`) is unchanged, and `--remote` skips `antigravity` until remote header variable expansion is verified.
+
+### Fixed
+- `heartwood connect --write` no longer creates or reports a zero-byte `.heartwood-backup-*` file when the target config file did not exist before (such as a first-time Hermes or Antigravity install). Replacing an existing config file still creates a private (`0o600`) exact-bytes backup before atomic replacement.
+
+### Changed
+- Updated the setup and key-custody guides in `docs/` (`docs/integrations/connect.md`, `docs/security/key-custody.md`, `docs/integrations/mcp-quickstart.md`, `docs/integrations/one-memory-claude-code-and-codex.md`, `docs/integrations/codex-quickstart.md`, `docs/integrations/team-gateway.md`, `docs/platform-support.md`) to store `HEARTWOOD_KEY_CUSTODY_ROOT_B64` in macOS Keychain via `security -i` stdin or a Python `keyring` helper instead of passing the secret in process arguments (`security add-generic-password -w "$(...)"`), and to document tool versions and install methods: Codex CLI `0.177`+, Hermes via its official `install.sh` (Python 3.14 requirement), and Antigravity (`agy`, including print mode `agy --dangerously-skip-permissions -p "…"`).
+
 ## [0.2.14] - 2026-12-12
 
 ### Added

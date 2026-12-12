@@ -42,7 +42,9 @@ mkdir -p /absolute/path/to/project-memory
 
 Use the same absolute database path and tenant in both configs to share one
 store across working directories. Keep the database and its sidecars outside
-Git. Use one stable, base64url-encoded 32-byte root from your secret manager.
+Git. Use one stable, base64url-encoded 32-byte root from your secret manager
+(on macOS Keychain, store it via `security -i` stdin or a Python `keyring`
+helper—never `security add-generic-password -w "$(...)"`; see [Key custody](../security/key-custody.md#storing-the-custody-root-in-macos-keychain-without-argv)).
 Both clients need that root, including for read-only access to wrapped data.
 Use the existing root for an existing wrapped store, and set the same
 `HEARTWOOD_KEY_CUSTODY_KEY_ID` (non-secret) in both server configs so Codex's
@@ -98,10 +100,11 @@ reference in the config and the value in your secret manager.
 
 ### Let Codex write
 
-Have your secret manager supply the same variable to the Codex launcher. Add
-this table to the trusted project's `.codex/config.toml` or your user config.
-Codex forwards the variables named in `env_vars` to the local server and applies
-the literal non-secret settings from `[mcp_servers.heartwood.env]`.
+Use **Codex CLI 0.177 or later**. Have your secret manager supply the same
+variable to the Codex launcher. Add this table to the trusted project's
+`.codex/config.toml` or your user config. Codex forwards the variables named in
+`env_vars` to the local server and applies the literal non-secret settings from
+`[mcp_servers.heartwood.env]`.
 
 ```toml
 [mcp_servers.heartwood]

@@ -69,6 +69,58 @@ resolves them, including during recall. After that, every process that opens the
 shared store needs the same custody root and key ID, including read-only
 servers. Configure the shared root and key ID before the first write.
 
+### Storing the Custody Root in macOS Keychain (Without argv)
+
+On macOS, never pass the custody root in command-line arguments (for example,
+**never** run `security add-generic-password -w "$(...)"`): process arguments
+are briefly visible via `ps` and can be captured in shell history. Instead,
+write the root via `security -i` on stdin or through a small Python `keyring`
+helper (without `-U`, so an existing custody root is never overwritten by
+accident):
+
+```sh
+# Option 1: pipe into security -i over stdin (no extra packages)
+python3 - <<'PY'
+import base64, secrets, subprocess
+root = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+subprocess.run(
+    ["security", "-i"],
+    input=f'add-generic-password -a local-root-v1 -s heartwood-custody-root -w "{root}"\n',
+    text=True,
+    check=True,
+)
+PY
+```
+
+To store an existing root interactively without placing it in `argv`, pass `-w`
+as the last flag so `security` prompts on the TTY:
+
+```sh
+security add-generic-password -a local-root-v1 -s heartwood-custody-root -w
+```
+
+Or use Python's `keyring` package (`pip install keyring`), reading from memory
+or stdin (`getpass.getpass()` / `sys.stdin.read().strip()`):
+
+```sh
+# Option 2: Python keyring helper (secret never enters argv)
+python3 - <<'PY'
+import base64, secrets, keyring
+if keyring.get_password("heartwood-custody-root", "local-root-v1") is not None:
+    raise SystemExit("Refusing to overwrite existing Keychain entry")
+root = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+keyring.set_password("heartwood-custody-root", "local-root-v1", root)
+PY
+```
+
+Export the stored root in a new terminal before launching Heartwood or MCP
+clients (only the service and account names appear in `argv`):
+
+```sh
+export HEARTWOOD_KEY_CUSTODY_ROOT_B64="$(security find-generic-password -a local-root-v1 -s heartwood-custody-root -w)"
+export HEARTWOOD_KEY_CUSTODY_KEY_ID="local-root-v1"
+```
+
 ### MCP Server Startup Validation
 
 When `heartwood.adapters.mcp_server` starts (and again at lazy initialization

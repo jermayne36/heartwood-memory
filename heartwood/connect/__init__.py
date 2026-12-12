@@ -16,8 +16,8 @@ from pathlib import Path
 from .formats import ConfigError, merge_json, merge_toml, merge_yaml
 from .remote import COPILOT_DOCS, VARIABLES, entry as remote_entry, validate_url
 
-TOOLS = ('claude-code', 'codex', 'cursor', 'copilot', 'gemini', 'opencode', 'hermes')
-ALIASES = {'vscode': 'copilot'}
+TOOLS = ('claude-code', 'codex', 'cursor', 'copilot', 'gemini', 'antigravity', 'opencode', 'hermes')
+ALIASES = {'vscode': 'copilot', 'agy': 'antigravity'}
 ROOT_VARIABLE = 'HEARTWOOD_KEY_CUSTODY_ROOT_B64'  # Never written to configs or printed.
 KEY_ID_VARIABLE = 'HEARTWOOD_KEY_CUSTODY_KEY_ID'  # Non-secret ID; read only in local mode.
 ANCHOR_PATH_VARIABLE = 'HEARTWOOD_ANCHOR_PATH'  # Non-secret absolute path to local anchor sink.
@@ -25,12 +25,14 @@ ANCHOR_FINGERPRINT_VARIABLE = 'HEARTWOOD_ANCHOR_ROOT_FINGERPRINT'  # Non-secret 
 _PENDING_ANCHOR_FINGERPRINT = '<derived on --write after initializing store chain_id>'
 VSCODE_MCP_DOCS = 'https://code.visualstudio.com/docs/agents/reference/mcp-configuration'
 COPILOT_NOTE = 'Copilot CLI / VS Code Copilot harness (not legacy VS Code profile mcp.json)'
+ANTIGRAVITY_NOTE = 'inherits HEARTWOOD_KEY_CUSTODY_ROOT_B64 from the launching shell'
 DOCS = {
     'claude-code': 'https://code.claude.com/docs/en/mcp',
     'codex': 'https://developers.openai.com/codex/mcp/',
     'cursor': 'https://cursor.com/docs/context/mcp',
     'copilot': VSCODE_MCP_DOCS,
     'gemini': 'https://geminicli.com/docs/tools/mcp-server/',
+    'antigravity': 'https://antigravity.google/docs/mcp',
     'opencode': 'https://opencode.ai/docs/mcp-servers/',
     'hermes': 'https://hermesagent.com/docs/reference/mcp-config-reference',
 }
@@ -44,6 +46,7 @@ class Plan:
     after: str
     mode: str = 'write'
     note: str = ''
+    existed: bool = False
 
 
 def _normalize_tenant(value: str | None) -> str:
@@ -97,6 +100,7 @@ def _location(tool: str, home: Path, project: Path | None) -> Path:
         'cursor': (project if project else home) / '.cursor/mcp.json',
         'copilot': Path(os.environ.get('COPILOT_HOME', home / '.copilot')) / 'mcp-config.json',
         'gemini': (project if project else home) / '.gemini/settings.json',
+        'antigravity': home / '.gemini/config/mcp_config.json',
         'opencode': project / 'opencode.json' if project else Path(os.environ.get('XDG_CONFIG_HOME', home / '.config')) / 'opencode/opencode.json',
         'hermes': Path(os.environ.get('HERMES_HOME', home / '.hermes')) / 'config.yaml',
     }
@@ -112,6 +116,8 @@ def _location(tool: str, home: Path, project: Path | None) -> Path:
 
 def _installed(tool: str, home: Path) -> bool:
     tool = ALIASES.get(tool, tool)
+    if tool == 'antigravity':
+        return bool(shutil.which('agy'))
     if tool == 'copilot':
         return bool(shutil.which('copilot') or shutil.which('code') or (home / '.copilot').is_dir() or (home / '.vscode').is_dir())
     if tool == 'cursor':
@@ -182,6 +188,11 @@ def _entry(
         ]
         entry['required'] = True
         entry['startup_timeout_sec'] = 60
+    elif tool == 'antigravity':
+        # Antigravity passes the parent shell environment through to stdio servers,
+        # so the custody root stays out of mcp_config.json.
+        entry['disabled'] = False
+        note = ANTIGRAVITY_NOTE
     else:
         template = '${' + ROOT_VARIABLE + '}'
         if tool == 'cursor':
@@ -215,8 +226,15 @@ def _regular(path: Path) -> None:
         raise ConfigError('config is not a regular file')
 
 
+def _read_state(path: Path) -> tuple[bool, str]:
+    try:
+        return True, path.read_bytes().decode('utf-8')
+    except FileNotFoundError:
+        return False, ''
+
+
 def _read(path: Path) -> str:
-    return path.read_bytes().decode('utf-8') if path.exists() else ''
+    return _read_state(path)[1]
 
 
 def plan(
@@ -235,8 +253,10 @@ def plan(
     tool = ALIASES.get(tool, tool)
     path = _location(tool, home, project)
     _regular(path)
-    before = _read(path)
+    existed, before = _read_state(path)
     if remote:
+        if tool not in VARIABLES:
+            raise ConfigError(f'{tool}: remote environment-reference format not verified')
         entry, mode, note = remote_entry(tool, remote), 'write', ''
         if tool == 'copilot':
             note = COPILOT_NOTE
@@ -300,35 +320,45 @@ def plan(
         if tool == 'opencode':
             keys = ('mcp', 'heartwood') if entry.get('enabled') else ('mcp', 'servers', 'heartwood')
         after = merge_json(before, keys, entry)
-    return Plan(tool, path, before, after, mode, note)
+    return Plan(tool, path, before, after, mode, note, existed)
 
 
 def _write(plan: Plan) -> Path | None:
     path = plan.path
     _regular(path)
-    current = _read(path)
-    if current != plan.before:
+    existed, current = _read_state(path)
+    if existed != plan.existed or current != plan.before:
         raise ConfigError('config changed after planning; rerun connect')
     if plan.before == plan.after:
         return None
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Every backup has a unique name, private permissions, and exact old bytes.
-    fd, backup_name = tempfile.mkstemp(prefix=path.name + '.heartwood-backup-', dir=path.parent)
-    backup = Path(backup_name)
-    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
-        stream.write(plan.before)
-    fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    backup: Path | None = None
+    temporary: str | None = None
     try:
+        if plan.existed:
+            # Every backup has a unique name, private permissions, and exact old bytes.
+            fd, backup_name = tempfile.mkstemp(prefix=path.name + '.heartwood-backup-', dir=path.parent)
+            backup = Path(backup_name)
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
+                stream.write(plan.before)
+                stream.flush()
+                os.fsync(stream.fileno())
+        fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
         with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
             stream.write(plan.after)
             stream.flush()
             os.fsync(stream.fileno())
         _regular(path)
-        if _read(path) != plan.before:
+        current_existed, current_text = _read_state(path)
+        if current_existed != plan.existed or current_text != plan.before:
             raise ConfigError('config changed before replacement; rerun connect')
         os.replace(temporary, path)
+    except BaseException:
+        if backup is not None and backup.exists():
+            backup.unlink()
+        raise
     finally:
-        if os.path.exists(temporary):
+        if temporary is not None and os.path.exists(temporary):
             os.unlink(temporary)
     return backup
 
@@ -359,7 +389,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         '--tools',
         default='all',
         metavar='NAMES',
-        help='all (default) or comma-separated tool names: ' + ','.join(TOOLS) + ' (alias: vscode -> copilot).',
+        help='all (default) or comma-separated tool names: ' + ','.join(TOOLS) + ' (aliases: vscode -> copilot, agy -> antigravity).',
     )
     destination = parser.add_mutually_exclusive_group(required=True)
     destination.add_argument('--db', type=Path, metavar='PATH', help='Absolute path to the shared local SQLite store.')
@@ -513,7 +543,7 @@ def main(argv: list[str] | None = None) -> None:
     supported = (*TOOLS, *ALIASES)
     tools = list(TOOLS) if args.tools == 'all' else list(dict.fromkeys(args.tools.split(',')))
     if not tools or any(tool not in supported for tool in tools):
-        parser.error('--tools must be all or comma-separated names: ' + ','.join(TOOLS) + ' (alias: vscode -> copilot)')
+        parser.error('--tools must be all or comma-separated names: ' + ','.join(TOOLS) + ' (aliases: vscode -> copilot, agy -> antigravity)')
     tools = list(dict.fromkeys(ALIASES.get(tool, tool) for tool in tools))
     if args.remote:
         print('Remote mode: no database path, tenant, principal, or custody variable is set; identity comes from the token.')
@@ -611,7 +641,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.write and not failed:
             try:
                 backup = _write(item)
-                print(f'  written; backup: {backup}')
+                if backup is None:
+                    print('  written (new file)')
+                else:
+                    print(f'  written; backup: {backup}')
             except (ConfigError, OSError) as exc:
                 print(f'{item.tool}: write failed ({type(exc).__name__}); rerun to inspect remaining changes', file=sys.stderr)
                 raise SystemExit(1) from exc

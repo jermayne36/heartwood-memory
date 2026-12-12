@@ -56,13 +56,14 @@ heartwood connect \
 ```
 
 `--tools all` is the default. Select tools with comma-separated names, for
-example `--tools claude-code,codex,gemini` (`vscode` is accepted as an alias
-for `copilot`). Detection checks executables on `PATH` and standard
-installation directories (a leftover `~/.cursor/mcp.json` alone does not count
-as Cursor being installed). Missing tools are reported and skipped.
-`--project /absolute/path/to/project` selects project configs where supported;
-`copilot` and `hermes` use their user configs. Without `--project`, configs
-apply across projects.
+example `--tools claude-code,codex,antigravity,gemini` (`vscode` is accepted as
+an alias for `copilot`, and `agy` as an alias for `antigravity`). Detection
+checks executables on `PATH` and standard installation directories (a leftover
+`~/.cursor/mcp.json` alone does not count as Cursor being installed; Antigravity
+is detected by the `agy` binary on `PATH`, separate from Gemini CLI). Missing
+tools are reported and skipped. `--project /absolute/path/to/project` selects
+project configs where supported; `copilot`, `antigravity`, and `hermes` use
+their user configs. Without `--project`, configs apply across projects.
 
 Every server opens the same absolute SQLite file, tenant, and custody key ID,
 with its own `agent:<tool>` writer identity. Both `remember` and `recall`
@@ -83,7 +84,9 @@ only the tool's variable reference for the root; Codex lists
 `HEARTWOOD_KEY_CUSTODY_KEY_ID`, `HEARTWOOD_ANCHOR_PATH`, and
 `HEARTWOOD_ANCHOR_ROOT_FINGERPRINT` values literally in
 `[mcp_servers.heartwood.env]` so tools that filter their environment always
-pass the same custody key ID and anchor pin. At startup (and before lazy
+pass the same custody key ID and anchor pin, while Antigravity (`agy`) passes
+the launching shell environment through so the custody root is omitted from
+`~/.gemini/config/mcp_config.json` entirely. At startup (and before lazy
 initialization or writes), the MCP server validates
 `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and checks active wrapped envelopes for its
 tenant. It refuses to start—and writes nothing—when:
@@ -102,6 +105,60 @@ tenant. It refuses to start—and writes nothing—when:
 
 None of these errors echo the custody root value; see the [custody
 guide](../security/key-custody.md).
+
+### Storing the custody root in macOS Keychain (without argv)
+
+Never pass the custody root in process arguments (for example, **never** run
+`security add-generic-password -w "$(...)"`): command-line arguments are
+briefly visible to other local processes via `ps` and can land in shell
+history. Instead, feed `security -i` over stdin or use a small Python `keyring`
+helper (omit `-U` or check existence first so an existing custody root is never
+overwritten by accident):
+
+```sh
+# Option 1: generate a 32-byte base64url root and store via security -i stdin (no extra packages)
+python3 - <<'PY'
+import base64, secrets, subprocess
+root = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+subprocess.run(
+    ["security", "-i"],
+    input=f'add-generic-password -a local-root-v1 -s heartwood-custody-root -w "{root}"\n',
+    text=True,
+    check=True,
+)
+PY
+```
+
+To store an **existing** custody root without putting it in `argv`, pass `-w` as
+the final flag so `security` prompts interactively on the TTY:
+
+```sh
+security add-generic-password -a local-root-v1 -s heartwood-custody-root -w
+```
+
+Or use Python's `keyring` package (`pip install keyring`), reading from memory
+or stdin (`getpass.getpass()` / `sys.stdin.read().strip()`) so the secret never
+enters `argv`:
+
+```sh
+# Option 2: store via Python keyring helper (never puts the secret in argv)
+python3 - <<'PY'
+import base64, secrets, keyring
+if keyring.get_password("heartwood-custody-root", "local-root-v1") is not None:
+    raise SystemExit("Refusing to overwrite existing Keychain entry")
+root = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+keyring.set_password("heartwood-custody-root", "local-root-v1", root)
+PY
+```
+
+Load the stored root into your shell before launching tools or running
+`heartwood connect` (only the service and account names appear in `argv`, and
+`export` is a shell builtin):
+
+```sh
+export HEARTWOOD_KEY_CUSTODY_ROOT_B64="$(security find-generic-password -a local-root-v1 -s heartwood-custody-root -w)"
+export HEARTWOOD_KEY_CUSTODY_KEY_ID="local-root-v1"
+```
 
 ### When recall receipts appear and how to verify
 
@@ -142,10 +199,12 @@ their line number and UTF-8 byte range). It omits adjacent settings, which may
 contain secrets. A dry run against a new store creates no files. Against an
 existing store, it may leave empty SQLite side files (`-wal`/`-shm`); they hold
 no data.
-`--write` saves a private, uniquely named backup before replacing each config.
-A backup for a new file is empty. Repeating the command creates no extra backups
-or changes. Restore an existing config by copying its reported backup over it;
-for a newly created config, remove the new file to undo the installation.
+`--write` saves a private, uniquely named backup before replacing an existing
+config. When the target config file does not exist yet, `--write` creates it
+directly without writing or reporting a backup. Repeating the command creates
+no extra backups or changes. Restore an existing config by copying its reported
+backup over it; for a newly created config, remove the new file to undo the
+installation.
 With `--project`, configs and backups are written inside the project. The
 config holds this machine's absolute Python and store paths, and a backup
 holds the previous file's bytes. Keep both out of Git (for example, add
@@ -161,8 +220,9 @@ approve their MCP server/tool prompts as appropriate.
 
 ## Config destinations and sources
 
-Formats below follow the linked official docs. All currently listed formats
-support environment references or named forwarding, so all permit writes.
+Formats below follow the linked official docs. Every listed target keeps the
+custody root out of the config file (via environment references, named
+forwarding, or parent-shell inheritance), so all permit writes.
 
 | Tool | User config | With `--project` | Root reference | Official documentation |
 | --- | --- | --- | --- | --- |
@@ -171,6 +231,7 @@ support environment references or named forwarding, so all permit writes.
 | Cursor (`cursor`) | `~/.cursor/mcp.json` | `.cursor/mcp.json` | `${env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://cursor.com/docs/context/mcp) |
 | Copilot CLI / VS Code Copilot harness (`copilot`, alias `vscode`) | `~/.copilot/mcp-config.json` (`COPILOT_HOME` respected) | same user config | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration), [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
 | Gemini CLI (`gemini`) | `~/.gemini/settings.json` | `.gemini/settings.json` | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://geminicli.com/docs/tools/mcp-server/), [locations](https://geminicli.com/docs/get-started/configuration/) |
+| Antigravity (`antigravity`, alias `agy`) | `~/.gemini/config/mcp_config.json` (symlinked from `~/.gemini/antigravity/mcp_config.json`) | same user config | Inherited from launching shell (omitted from config) | [MCP](https://antigravity.google/docs/mcp) |
 | opencode (`opencode`) | `~/.config/opencode/opencode.json` (`XDG_CONFIG_HOME` respected) | `opencode.json` | `{env:HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP](https://opencode.ai/docs/mcp-servers/), [locations](https://opencode.ai/docs/config/), [v1 schema](https://github.com/anomalyco/opencode/blob/v1.18.25/packages/web/src/content/docs/mcp-servers.mdx) |
 | Hermes (`hermes`) | `~/.hermes/config.yaml` (`HERMES_HOME` respected) | same user config | `${HEARTWOOD_KEY_CUSTODY_ROOT_B64}` | [MCP reference](https://hermesagent.com/docs/reference/mcp-config-reference) |
 
@@ -179,6 +240,27 @@ checks the installed CLI version and selects its format. Existing `.jsonc`
 files are supported; having both `.json` and `.jsonc` is reported as a conflict.
 Hermes YAML edits require PyYAML in Heartwood's Python environment. Nonempty
 flow-style YAML MCP mappings should be converted to block mappings first.
+
+### Tool versions and install notes
+
+- **Codex CLI**: use version **0.177 or later** so `env_vars` forwarding and
+  literal `[mcp_servers.heartwood.env]` entries work together for shared wrapped
+  stores.
+- **Hermes**: install Hermes via its official `install.sh` installer—a plain
+  `pip install` fails because Hermes requires Python 3.14. Keep Heartwood in
+  its own Python 3.11+ virtual environment; `heartwood connect` writes
+  Heartwood's interpreter path into `~/.hermes/config.yaml`.
+- **Antigravity (`agy`)**: configure with `heartwood connect --tools antigravity`
+  (or `--tools agy`, or `--tools all` when `agy` is on `PATH`). Connect writes
+  `~/.gemini/config/mcp_config.json` with `disabled: false`,
+  `HEARTWOOD_MCP_PRINCIPAL_ID=agent:antigravity`, and no custody root entry so
+  `agy` passes `HEARTWOOD_KEY_CUSTODY_ROOT_B64` through from your launching
+  shell. The `gemini` target (`~/.gemini/settings.json`) remains separate for
+  Gemini CLI. For non-interactive single-prompt checks, use `agy`'s print mode:
+  `agy --dangerously-skip-permissions -p "…"` (ensure
+  `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is exported in the launching shell).
+  That flag lets `agy` run tools without asking, and the custody root is in
+  that shell's environment, so use it only in a sandboxed or throwaway session.
 
 ### VS Code and Copilot user configuration
 

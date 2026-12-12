@@ -6,7 +6,9 @@ existing MCP server. The supported path today is local stdio: Codex starts
 Phase 2 roadmap item and should not be documented as live until an HTTP MCP
 endpoint exists, is deployed, and is smoke-tested.
 
-Minimum Codex CLI version for this recipe: `0.141.0`.
+Minimum Codex CLI version for this recipe: `0.141.0`. For shared multi-tool
+`heartwood connect` setups with wrapped custody (`env_vars` forwarding alongside
+literal `[mcp_servers.heartwood.env]` settings), use Codex CLI `0.177` or later.
 
 ## Prerequisites
 
@@ -44,8 +46,10 @@ the tenant has explicitly approved write or erasure access for Codex.
 If the shared store uses wrapped keys, the Codex-launched server needs the same
 `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and `HEARTWOOD_KEY_CUSTODY_KEY_ID` as every other
 server opening that store, including if Codex has only read access. Supply the
-root through your secret manager when launching the server. The examples below
-show the configuration for a raw-local store.
+root through your secret manager when launching the server (on macOS Keychain,
+store it via `security -i` stdin or a Python `keyring` helper—never
+`security add-generic-password -w "$(...)"`; see [Key custody](../security/key-custody.md#storing-the-custody-root-in-macos-keychain-without-argv)).
+The examples below show the configuration for a raw-local store.
 
 ```bash
 codex mcp add heartwood \

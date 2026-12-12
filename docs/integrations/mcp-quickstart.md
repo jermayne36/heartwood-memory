@@ -39,7 +39,13 @@ Override `HEARTWOOD_DB_PATH` when you want MCP to use the same store built by
 `import-markdown` or `bulk-remember`. If that store uses wrapped keys, give every
 server that opens it the same `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and
 `HEARTWOOD_KEY_CUSTODY_KEY_ID`, including read-only servers. Supply the root
-through your secret manager when launching the server.
+through your secret manager when launching the server (on macOS Keychain, write
+the root via `security -i` stdin or a Python `keyring` helper—never
+`security add-generic-password -w "$(...)"`; see [Key custody](../security/key-custody.md#storing-the-custody-root-in-macos-keychain-without-argv)).
+For multi-tool local setup—including Codex CLI 0.177+, Hermes (installed via
+its official `install.sh`, since a `pip` install fails on its Python 3.14
+requirement), and Antigravity (`agy`, print mode
+`agy --dangerously-skip-permissions -p "…"`)—see [Connect coding tools](connect.md).
 
 ### Recall receipts and audit verification
 

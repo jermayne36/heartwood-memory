@@ -38,6 +38,11 @@ python -m pip install PyYAML==6.0.3
 python -m pytest tests/test_hermes_integration.py -q
 ```
 
+To install the Hermes CLI itself as an MCP client (separate from the optional
+provider-contract test above), use Hermes's official `install.sh`—a plain `pip`
+install fails because Hermes requires Python 3.14. See
+[Connect coding tools](integrations/connect.md).
+
 On Windows PowerShell, activate the environment with
 `.\.venv\Scripts\Activate.ps1`; the remaining commands are unchanged.
 
