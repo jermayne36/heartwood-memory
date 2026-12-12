@@ -259,6 +259,8 @@ flow-style YAML MCP mappings should be converted to block mappings first.
   Gemini CLI. For non-interactive single-prompt checks, use `agy`'s print mode:
   `agy --dangerously-skip-permissions -p "…"` (ensure
   `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is exported in the launching shell).
+  That flag lets `agy` run tools without asking, and the custody root is in
+  that shell's environment, so use it only in a sandboxed or throwaway session.
 
 ### VS Code and Copilot user configuration
 
