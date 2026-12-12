@@ -2,10 +2,10 @@
 
 All notable changes to `heartwood-memory` are documented here.
 
-## [Unreleased]
+## [0.2.14] - 2026-12-12
 
 ### Added
-- `heartwood anchor-fingerprint` (alias `anchor-root-fingerprint`) prints the non-secret `sha256:<64 hex>` anchor verification-root fingerprint for a store and local anchor path (with `--raw` for shell substitution and `--no-init` for strictly read-only inspection), never printing the custody root or signing private key.
+- `heartwood anchor-fingerprint` (alias `anchor-root-fingerprint`) prints the non-secret `sha256:<64 hex>` anchor verification-root fingerprint for a store and local anchor path (with `--raw` for shell substitution and `--no-init` to inspect an existing store without writing to the database), never printing the custody root or signing private key. A dry run against an existing store or an inspection with `--no-init` may leave empty SQLite side files (`-wal`/`-shm`); they hold no data.
 
 ### Fixed
 - `heartwood connect` now writes `HEARTWOOD_ANCHOR_PATH` (absolute, defaulting to `audit-anchors.jsonl` beside `--db`, or `--anchors` / `HEARTWOOD_ANCHOR_PATH`) and `HEARTWOOD_ANCHOR_ROOT_FINGERPRINT` (derived via the `anchor-fingerprint` helper from `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and the store's `chain_id`, or supplied explicitly via `--anchor-root-fingerprint`) into every generated local config—and adds both to Codex `env_vars`—so `recall` returns signed `heartwood.recall-receipt.v2` receipts and `heartwood verify-audit` passes after a standard install.
@@ -16,6 +16,7 @@ All notable changes to `heartwood-memory` are documented here.
 - `heartwood connect` now checks Cursor executables or application/extension directories rather than treating a lone leftover `~/.cursor/mcp.json` (or a generic `agent` binary) as an installed Cursor instance, and strips `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and `HEARTWOOD_TOKEN_*` by key name before probing `opencode --version`.
 
 ### Changed
+- Removed the unused `postgres` extra, psycopg from the `dev` dependencies, and `requirements-postgres.txt`. Heartwood stores data in SQLite; Postgres remains a source for JSONL projections.
 - Updated `README.md` (`key-destruction receipt`), `docs/api/provable-recall-and-erasure.md` (heading `Recall and erasure receipts`), and the install/setup guides (`connect.md`, `mcp-quickstart.md`, `one-memory-claude-code-and-codex.md`, `key-custody.md`) to explain when recall receipts appear, how to print the anchor fingerprint with `heartwood anchor-fingerprint`, and how to verify with `heartwood verify-audit`.
 - `heartwood connect` now names the Copilot target `copilot` across both local and remote modes (keeping `vscode` as a documented alias), always writes `$COPILOT_HOME/mcp-config.json` (`~/.copilot/mcp-config.json`) with an explicit note that it targets Copilot CLI and the VS Code Copilot harness rather than VS Code's deprecated profile `mcp.json` or `.vscode/mcp.json`, renders dry-run previews as readable line-by-line diffs without echoing adjacent settings, and documents comma-separated tool names in `--help`.
 - MCP `remember` responses now include `created_by` alongside `recall` results.

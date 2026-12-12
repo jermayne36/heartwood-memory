@@ -46,6 +46,8 @@ heartwood bulk-remember `
 
 ## Example JSONL Record
 
+Each record must be on one line in the .jsonl file; it is expanded here for reading.
+
 ```json
 {
   "tenant": "acme",
