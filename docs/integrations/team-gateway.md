@@ -33,7 +33,9 @@ runtime configuration, so selecting both writes one entry. The deprecated
 editor-managed `.vscode/mcp.json` format is not written. Missing installations
 are skipped. As in local mode, opencode v1 and v2 use their respective containers;
 `XDG_CONFIG_HOME` and `HERMES_HOME` override the default locations. Hermes config
-editing requires PyYAML in Heartwood's Python environment.
+editing requires PyYAML in Heartwood's Python environment. Antigravity (`agy`)
+is currently local-only and skipped in `--remote` mode until remote header
+variable expansion is verified.
 
 Remote mode uses user config only; `--db`, `--project`, and `--tenant` cannot be
 combined with it. It sets no database path, tenant, principal, or custody variable:
@@ -51,7 +53,7 @@ URLs must use HTTPS, except HTTP on a literal loopback address or `localhost`.
 URLs containing usernames, passwords, query strings, fragments, or variable
 templates such as `${NAME}` are refused.
 Preview, backup, conflict handling, and repeat runs work as described in
-[connect](connect.md#credentials-and-changes). An existing, different
+[connect](connect.md#credentials-receipts-and-changes). An existing, different
 `heartwood` entry is preserved; reconcile it manually before retrying.
 
 ## Verify in the coding tool

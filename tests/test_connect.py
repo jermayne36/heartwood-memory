@@ -76,6 +76,9 @@ def test_dry_run_write_backup_idempotence(home, capsys, tool, scoped):
     assert not db.exists()
     main([*args, '--write'])
     written_out = capsys.readouterr().out
+    assert 'written (new file)' in written_out
+    assert 'written; backup:' not in written_out
+    assert '.heartwood-backup-' not in written_out
     assert TEST_ROOT_B64 not in written_out
     assert db.exists()
     expected_fp = anchor_fingerprint_for_store(
@@ -88,10 +91,10 @@ def test_dry_run_write_backup_idempotence(home, capsys, tool, scoped):
     assert expected_fp in item.after
     assert TEST_ROOT_B64 not in item.after
     backups = list(item.path.parent.glob(item.path.name + '.heartwood-backup-*'))
-    assert len(backups) == 1 and backups[0].read_bytes() == b''
+    assert backups == []
     assert item.path.stat().st_mode & 0o777 == 0o600
     main([*args, '--write'])
-    assert len(list(item.path.parent.glob(item.path.name + '.heartwood-backup-*'))) == 1
+    assert list(item.path.parent.glob(item.path.name + '.heartwood-backup-*')) == []
     assert 'already connected' in capsys.readouterr().out
 
 
@@ -171,9 +174,12 @@ def test_vscode_alias_targets_copilot_user_config_with_clear_note(home, capsys):
     db = home / 'shared.sqlite'
     main(['--tools', 'vscode,copilot', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID, '--project', str(project), '--write'])
     output = capsys.readouterr().out
-    assert output.count('written; backup:') == 1
+    assert output.count('written (new file)') == 1
+    assert 'written; backup:' not in output
+    assert '.heartwood-backup-' not in output
     assert 'Copilot CLI / VS Code Copilot harness (not legacy VS Code profile mcp.json)' in output
     assert not (project / '.vscode').exists()
+    assert list((home / '.copilot').glob('*.heartwood-backup-*')) == []
     cfg = json.loads((home / '.copilot/mcp-config.json').read_text())['mcpServers']['heartwood']
     assert cfg['env']['HEARTWOOD_MCP_PRINCIPAL_ID'] == 'agent:copilot'
     assert cfg['env']['HEARTWOOD_TENANT'] == 'tenant:laptop'
@@ -206,6 +212,8 @@ def test_help_documents_comma_separated_tools_and_key_id(capsys):
     assert 'comma-separated' in help_text
     assert '--key-id' in help_text
     assert 'vscode -> copilot' in help_text
+    assert 'antigravity' in help_text
+    assert 'agy -> antigravity' in help_text
 
 
 def test_jsonc_preserves_unrelated_bytes_and_diff_does_not_echo_them():
@@ -313,7 +321,10 @@ def test_explicit_fingerprint_never_reads_custody_environment_or_opens_store(hom
     db = home / 'store'
     for tool in TOOLS:
         item = plan(tool, db, 'test', home, None, key_id=TEST_KEY_ID, anchor_root_fingerprint=EXPLICIT_FINGERPRINT)
-        assert ROOT_VARIABLE in item.after
+        if tool == 'antigravity':
+            assert ROOT_VARIABLE not in item.after
+        else:
+            assert ROOT_VARIABLE in item.after
         assert ANCHOR_PATH_VARIABLE in item.after
         assert EXPLICIT_FINGERPRINT in item.after
         assert 'throwaway-root-sentinel-never-read' not in item.after
@@ -433,5 +444,215 @@ def test_cli_is_dependency_light_and_detects_only_installed_tools(tmp_path):
     assert TEST_ROOT_B64 not in done.stdout + done.stderr
     assert 'claude-code: not detected' in done.stdout
     assert 'cursor: not detected' in done.stdout
+    assert 'antigravity: not detected' in done.stdout
     assert not (tmp_path / '.codex/config.toml').exists()
     assert not (tmp_path / 'store').exists()
+
+
+@pytest.mark.parametrize('scoped', [False, True])
+def test_antigravity_target_write_schema_alias_symlink_and_no_root_in_file(home, capsys, scoped):
+    project = home / 'project' if scoped else None
+    if project:
+        project.mkdir()
+    target = home / '.gemini/config/mcp_config.json'
+    # Antigravity symlinks ~/.gemini/antigravity/mcp_config.json -> ~/.gemini/config/mcp_config.json.
+    (home / '.gemini/antigravity').mkdir(parents=True)
+    alias_symlink = home / '.gemini/antigravity/mcp_config.json'
+    alias_symlink.symlink_to(target)
+    db = home / 'shared.sqlite'
+    expected_anchor = (home / 'audit-anchors.jsonl').resolve()
+    args = ['--tools', 'agy,antigravity', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID]
+    if project:
+        args += ['--project', str(project)]
+    main(args)
+    preview = capsys.readouterr().out
+    assert str(target) in preview
+    assert 'https://antigravity.google/docs/mcp' in preview
+    assert '"disabled": false' in preview
+    assert '"HEARTWOOD_MCP_PRINCIPAL_ID": "agent:antigravity"' in preview
+    assert ROOT_VARIABLE not in preview.split('Dry run.')[0] or 'inherits HEARTWOOD_KEY_CUSTODY_ROOT_B64' in preview
+    assert TEST_ROOT_B64 not in preview
+    assert not target.exists() and not db.exists()
+
+    main([*args, '--write'])
+    written = capsys.readouterr().out
+    assert written.count('written (new file)') == 1
+    assert 'written; backup:' not in written
+    assert '.heartwood-backup-' not in written
+    assert TEST_ROOT_B64 not in written
+    assert target.is_file()
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert alias_symlink.is_symlink() and alias_symlink.resolve() == target.resolve()
+    assert list(target.parent.glob(target.name + '.heartwood-backup-*')) == []
+    assert not (home / '.gemini/settings.json').exists()
+    if project:
+        assert not (project / '.agents/mcp_config.json').exists()
+
+    expected_fp = anchor_fingerprint_for_store(
+        db, expected_anchor, key_id=TEST_KEY_ID, init_store=False
+    )['verification_root_fingerprint']
+    cfg = json.loads(target.read_text())['mcpServers']['heartwood']
+    assert cfg['command'] == sys.executable
+    assert cfg['args'] == ['-m', 'heartwood.adapters.mcp_server']
+    assert cfg['disabled'] is False
+    assert 'type' not in cfg
+    assert cfg['env'] == {
+        'HEARTWOOD_DB_PATH': str(db.resolve()),
+        'HEARTWOOD_TENANT': 'tenant:laptop',
+        KEY_ID_VARIABLE: TEST_KEY_ID,
+        ANCHOR_PATH_VARIABLE: str(expected_anchor),
+        ANCHOR_FINGERPRINT_VARIABLE: expected_fp,
+        'HEARTWOOD_MCP_PRINCIPAL_ID': 'agent:antigravity',
+        'HEARTWOOD_MCP_ALLOWED_TOOLS': 'recall,remember,health',
+    }
+    assert ROOT_VARIABLE not in cfg['env']
+    assert TEST_ROOT_B64 not in target.read_text()
+
+    main([*args, '--write'])
+    assert 'already connected; unchanged' in capsys.readouterr().out
+    assert list(target.parent.glob(target.name + '.heartwood-backup-*')) == []
+
+
+def test_antigravity_existing_config_backup_and_conflict_preservation(home, capsys):
+    target = home / '.gemini/config/mcp_config.json'
+    target.parent.mkdir(parents=True)
+    before = '{"mcpServers":{"other":{"command":"other-tool","disabled":false}}}\n'
+    target.write_text(before)
+    db = home / 'shared.sqlite'
+    main(['--tools', 'antigravity', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID, '--write'])
+    out = capsys.readouterr().out
+    assert 'written; backup:' in out
+    backups = list(target.parent.glob(target.name + '.heartwood-backup-*'))
+    assert len(backups) == 1
+    assert backups[0].read_text() == before
+    assert backups[0].stat().st_mode & 0o777 == 0o600
+    parsed = json.loads(target.read_text())['mcpServers']
+    assert parsed['other'] == {'command': 'other-tool', 'disabled': False}
+    assert parsed['heartwood']['disabled'] is False
+    assert parsed['heartwood']['env']['HEARTWOOD_MCP_PRINCIPAL_ID'] == 'agent:antigravity'
+
+    # Conflicting existing heartwood entry aborts cleanly without echoing existing values or adding a backup.
+    conflict_before = '{"mcpServers":{"heartwood":{"command":"sentinel-existing-agy","disabled":false}}}\n'
+    target.write_text(conflict_before)
+    with pytest.raises(SystemExit) as exited:
+        main(['--tools', 'agy', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID, '--write'])
+    assert exited.value.code == 1
+    captured = capsys.readouterr()
+    assert 'sentinel-existing-agy' not in captured.out + captured.err
+    assert target.read_text() == conflict_before
+    assert len(list(target.parent.glob(target.name + '.heartwood-backup-*'))) == 1
+
+
+def test_antigravity_detected_only_by_agy_binary_and_gemini_unchanged(tmp_path, monkeypatch):
+    home = tmp_path.resolve() / 'home'
+    home.mkdir()
+    monkeypatch.setattr('heartwood.connect.shutil.which', lambda name: None)
+    (home / '.gemini/config').mkdir(parents=True)
+    # ~/.gemini and ~/.gemini/config alone must NOT trigger antigravity, while gemini remains detected.
+    assert _installed('antigravity', home) is False
+    assert _installed('agy', home) is False
+    assert _installed('gemini', home) is True
+    assert plan('gemini', home / 'store.sqlite', 'laptop', home, None, key_id=TEST_KEY_ID, anchor_root_fingerprint=EXPLICIT_FINGERPRINT).path == home / '.gemini/settings.json'
+
+    # Subprocess with a stub agy binary on PATH writes ~/.gemini/config/mcp_config.json without touching gemini.
+    fresh_home = tmp_path.resolve() / 'fresh-home'
+    fresh_home.mkdir()
+    bin_dir = tmp_path.resolve() / 'bin'
+    bin_dir.mkdir()
+    stub_agy = bin_dir / 'agy'
+    stub_agy.write_text('#!/bin/sh\necho 1.5.30\n')
+    stub_agy.chmod(0o755)
+    root = Path(__file__).resolve().parents[1]
+    db = fresh_home / 'shared.sqlite'
+    env = {
+        'HOME': str(fresh_home),
+        'PATH': str(bin_dir),
+        'PYTHONPATH': str(root),
+        ROOT_VARIABLE: TEST_ROOT_B64,
+    }
+    done = subprocess.run(
+        [sys.executable, '-m', 'heartwood.entrypoint', 'connect', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID, '--write'],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert done.returncode == 0, done.stderr
+    assert 'antigravity:' in done.stdout and 'written (new file)' in done.stdout
+    assert 'written; backup:' not in done.stdout
+    assert '.heartwood-backup-' not in done.stdout
+    assert 'gemini: not detected' in done.stdout
+    assert TEST_ROOT_B64 not in done.stdout + done.stderr
+    cfg_path = fresh_home / '.gemini/config/mcp_config.json'
+    assert cfg_path.is_file()
+    assert not (fresh_home / '.gemini/settings.json').exists()
+    assert list(cfg_path.parent.glob('*.heartwood-backup-*')) == []
+    cfg = json.loads(cfg_path.read_text())['mcpServers']['heartwood']
+    assert cfg['disabled'] is False
+    assert cfg['env']['HEARTWOOD_MCP_PRINCIPAL_ID'] == 'agent:antigravity'
+    assert cfg['env']['HEARTWOOD_TENANT'] == 'tenant:laptop'
+    assert cfg['env'][KEY_ID_VARIABLE] == TEST_KEY_ID
+    assert ROOT_VARIABLE not in cfg['env']
+
+
+def test_first_time_hermes_connect_leaves_no_backup_and_existing_file_backs_up(home, capsys):
+    yaml = pytest.importorskip('yaml')
+    db = home / 'shared.sqlite'
+    hermes_cfg = home / '.hermes/config.yaml'
+    assert not hermes_cfg.exists()
+    main(['--tools', 'hermes', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID, '--write'])
+    first_out = capsys.readouterr().out
+    assert 'written (new file)' in first_out
+    assert 'written; backup:' not in first_out
+    assert '.heartwood-backup-' not in first_out
+    assert hermes_cfg.is_file()
+    assert hermes_cfg.stat().st_mode & 0o777 == 0o600
+    assert list(hermes_cfg.parent.glob('*.heartwood-backup-*')) == []
+    parsed = yaml.safe_load(hermes_cfg.read_text())['mcp_servers']['heartwood']
+    assert parsed['env']['HEARTWOOD_MCP_PRINCIPAL_ID'] == 'agent:hermes'
+
+    # Existing Hermes config DOES create an exact-bytes 0600 backup and reports it.
+    existing_bytes = b'model: gpt-5\n'
+    hermes_cfg.write_bytes(existing_bytes)
+    main(['--tools', 'hermes', '--db', str(db), '--tenant', 'laptop', '--key-id', TEST_KEY_ID, '--write'])
+    second_out = capsys.readouterr().out
+    assert 'written; backup:' in second_out
+    backups = list(hermes_cfg.parent.glob(hermes_cfg.name + '.heartwood-backup-*'))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == existing_bytes
+    assert backups[0].stat().st_mode & 0o777 == 0o600
+    assert 'model: gpt-5' in hermes_cfg.read_text()
+
+    # Race check: if a 0-byte file appears after planning against a missing path, _write refuses.
+    other_home = home / 'race-home'
+    other_home.mkdir()
+    item = plan('hermes', db, 'laptop', other_home, None, key_id=TEST_KEY_ID, anchor_root_fingerprint=EXPLICIT_FINGERPRINT)
+    assert item.existed is False
+    item.path.parent.mkdir(parents=True)
+    item.path.write_bytes(b'')
+    with pytest.raises(ConfigError, match='changed after planning'):
+        _write(item)
+    assert list(item.path.parent.glob('*.heartwood-backup-*')) == []
+
+
+def test_install_docs_document_keychain_stdin_keyring_and_tool_versions():
+    root = Path(__file__).resolve().parents[1]
+    connect_doc = (root / 'docs/integrations/connect.md').read_text(encoding='utf-8')
+    custody_doc = (root / 'docs/security/key-custody.md').read_text(encoding='utf-8')
+    mcp_doc = (root / 'docs/integrations/mcp-quickstart.md').read_text(encoding='utf-8')
+    two_writer_doc = (root / 'docs/integrations/one-memory-claude-code-and-codex.md').read_text(encoding='utf-8')
+    codex_doc = (root / 'docs/integrations/codex-quickstart.md').read_text(encoding='utf-8')
+    platform_doc = (root / 'docs/platform-support.md').read_text(encoding='utf-8')
+
+    for text in (connect_doc, custody_doc):
+        assert 'security -i' in text
+        assert 'keyring' in text
+        assert 'never' in text.lower() and 'security add-generic-password -w "$(...)"' in text
+        assert 'security add-generic-password -w "$(' not in text.replace('security add-generic-password -w "$(...)"', '')
+
+    assert '0.177' in connect_doc and '0.177' in two_writer_doc and '0.177' in codex_doc
+    assert 'install.sh' in connect_doc and 'Python 3.14' in connect_doc
+    assert 'install.sh' in platform_doc and 'Python 3.14' in platform_doc
+    assert 'antigravity' in connect_doc and '~/.gemini/config/mcp_config.json' in connect_doc
+    assert 'agy --dangerously-skip-permissions -p' in connect_doc
+    assert 'agy --dangerously-skip-permissions -p' in mcp_doc
+    assert 'without writing or reporting a backup' in connect_doc

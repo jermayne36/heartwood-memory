@@ -51,7 +51,9 @@ def test_golden_config_preview_backup_idempotence(home, capsys, tool):
     assert not path.exists()
     main([*args, '--write'])
     written = capsys.readouterr().out
-    assert 'written; backup:' in written
+    assert 'written (new file)' in written
+    assert 'written; backup:' not in written
+    assert '.heartwood-backup-' not in written
     text = path.read_text()
     if tool == 'codex':
         assert text == '[mcp_servers.heartwood]\nurl = "https://memory.example.com/mcp"\nbearer_token_env_var = "HEARTWOOD_TOKEN_CODEX"\n'
@@ -64,11 +66,10 @@ def test_golden_config_preview_backup_idempotence(home, capsys, tool):
         parsed = json.loads(text)['mcpServers']['heartwood']
     assert parsed == GOLDEN[tool]
     assert path.stat().st_mode & 0o777 == 0o600
-    backup = list(path.parent.glob(path.name + '.heartwood-backup-*'))
-    assert len(backup) == 1 and backup[0].read_bytes() == b''
+    assert list(path.parent.glob(path.name + '.heartwood-backup-*')) == []
     main([*args, '--write'])
     assert 'already connected; unchanged' in capsys.readouterr().out
-    assert list(path.parent.glob(path.name + '.heartwood-backup-*')) == backup
+    assert list(path.parent.glob(path.name + '.heartwood-backup-*')) == []
     assert path.read_text() == text
     assert all(value not in text for value in ('HEARTWOOD_DB_PATH', 'HEARTWOOD_TENANT', 'HEARTWOOD_MCP_PRINCIPAL_ID', 'HEARTWOOD_KEY_CUSTODY_ROOT_B64'))
 
@@ -174,6 +175,7 @@ def test_existing_settings_preserved_and_conflict_check_redacted(home, capsys, t
     path.write_text(before)
     args = ['--remote', URL, '--tools', tool, '--write']
     main(args)
+    assert 'written; backup:' in capsys.readouterr().out
     assert before.strip() in path.read_text() if tool in ('codex', 'hermes') else '"unrelated":"keep"' in path.read_text()
     backup = list(path.parent.glob(path.name + '.heartwood-backup-*'))
     assert backup[0].read_text() == before
@@ -186,8 +188,24 @@ def test_existing_settings_preserved_and_conflict_check_redacted(home, capsys, t
 
 def test_copilot_and_vscode_share_one_destination(home, capsys):
     main(['--remote', URL, '--tools', 'vscode,copilot', '--write'])
-    assert capsys.readouterr().out.count('written; backup:') == 1
+    out = capsys.readouterr().out
+    assert out.count('written (new file)') == 1
+    assert 'written; backup:' not in out
+    assert '.heartwood-backup-' not in out
     assert not (home / '.vscode').exists()
+    assert list((home / '.copilot').glob('*.heartwood-backup-*')) == []
+
+
+def test_antigravity_remote_mode_is_skipped_without_writing(home, capsys):
+    from heartwood.connect.formats import ConfigError
+
+    for extra in (['--tools', 'antigravity'], ['--tools', 'agy', '--write'], ['--tools', 'antigravity', '--check']):
+        main(['--remote', URL, *extra])
+        out = capsys.readouterr().out
+        assert 'antigravity: remote environment-reference format not verified; skipped' in out
+    assert not list(home.iterdir())
+    with pytest.raises(ConfigError, match='remote environment-reference format not verified'):
+        plan('antigravity', None, None, home, None, remote=URL)
 
 
 def test_opencode_v2_remote_container(home, monkeypatch):
