@@ -4,6 +4,8 @@ All notable changes to `heartwood-memory` are documented here.
 
 ## [Unreleased]
 
+## [0.2.15] - 2026-12-12
+
 ### Added
 - `heartwood connect` now supports the `antigravity` target (alias `agy`) for the Antigravity CLI, detected by the `agy` binary on `PATH`. It writes `~/.gemini/config/mcp_config.json` (symlinked from `~/.gemini/antigravity/mcp_config.json`) in `mcpServers` format with `disabled: false`, `HEARTWOOD_MCP_PRINCIPAL_ID=agent:antigravity`, and the same tenant, custody key ID, and audit-anchor settings as the other local targets while keeping `HEARTWOOD_KEY_CUSTODY_ROOT_B64` out of the config file (inherited from the launching shell). The existing `gemini` target (`~/.gemini/settings.json`) is unchanged, and `--remote` skips `antigravity` until remote header variable expansion is verified.
 
