@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import sqlite3
 import sys
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
@@ -42,6 +43,13 @@ from ..anchors import LocalFileAnchorSink
 from ..client import Heartwood
 from ..envelope import CLASSIFICATION_RANK
 from ..ergonomics import attr_pairs, list_value, normalize_tenant, policy_from, principal_from
+from ..key_custody import (
+    KeyCustodian,
+    RawKeyCustodian,
+    custodian_from_env,
+    envelope_key_id,
+    is_wrapped_key,
+)
 from ..policy import Principal
 from .memory_tool import MemoryToolBackend
 
@@ -290,6 +298,7 @@ class MCPMemoryAPI:
         unknown id.
         """
         client = self.client(tenant)
+        _validate_store_custody_open(client.store, client.tenant, client.keys.custodian)
         if supersedes is None:
             superseded_ids: tuple[str, ...] = ()
         elif isinstance(supersedes, str):
@@ -333,6 +342,7 @@ class MCPMemoryAPI:
             "id": mem_id,
             "tenant": client.tenant,
             "subject": subject,
+            "created_by": created_by,
             "classification": policy.classification,
             "roles": list(policy.roles),
             "source_ids": list(source_id_values),
@@ -468,6 +478,9 @@ class MCPMemoryAPI:
             cmd["old_path"], cmd["new_path"] = old_path, new_path
         if view_range:
             cmd["view_range"] = view_range
+        if command in {"create", "str_replace", "insert", "rename"}:
+            client = self.client(tenant)
+            _validate_store_custody_open(client.store, client.tenant, client.keys.custodian)
         return self.backend(
             tenant,
             created_by=created_by,
@@ -477,22 +490,161 @@ class MCPMemoryAPI:
         ).handle(cmd)
 
 
+class CustodyKeyIdMismatchError(ValueError):
+    """Raised when a store holds wrapped DEKs under a key ID other than this server's."""
+
+
+def _check_wrapped_key_ids(
+    tenant: str,
+    envelopes: list[bytes],
+    custodian: KeyCustodian,
+) -> None:
+    """Fail closed when active wrapped DEKs in `tenant` use a different key ID."""
+    wrapped_ids: set[str] = set()
+    malformed = False
+    for blob in envelopes:
+        if not is_wrapped_key(blob):
+            continue
+        try:
+            kid = envelope_key_id(blob)
+        except (ValueError, UnicodeDecodeError):
+            malformed = True
+            continue
+        if not isinstance(kid, str) or not kid:
+            malformed = True
+        else:
+            wrapped_ids.add(kid)
+    if not wrapped_ids and not malformed:
+        return
+
+    is_raw = (
+        isinstance(custodian, RawKeyCustodian)
+        or getattr(custodian.unwrap, "__func__", None) is KeyCustodian.unwrap
+    )
+    configured_key_id = None if is_raw else getattr(custodian, "key_id", None)
+
+    if is_raw or configured_key_id is None:
+        if wrapped_ids:
+            ids_text = ", ".join(repr(kid) for kid in sorted(wrapped_ids))
+            label = "key ID" if len(wrapped_ids) == 1 else "key IDs"
+            hint = (
+                " Set HEARTWOOD_KEY_CUSTODY_ROOT_B64 and "
+                f"HEARTWOOD_KEY_CUSTODY_KEY_ID={next(iter(wrapped_ids))}."
+                if len(wrapped_ids) == 1
+                else " Set HEARTWOOD_KEY_CUSTODY_ROOT_B64 and the matching HEARTWOOD_KEY_CUSTODY_KEY_ID."
+            )
+            raise CustodyKeyIdMismatchError(
+                f"Store custody mismatch for tenant {tenant!r}: store holds wrapped envelopes "
+                f"under {label} {ids_text}, but this server has no custody root configured "
+                f"({custodian.name}).{hint}"
+            )
+        raise CustodyKeyIdMismatchError(
+            f"Store custody mismatch for tenant {tenant!r}: store holds a wrapped envelope "
+            f"with a missing or unreadable key ID, and this server has no custody root "
+            f"configured ({custodian.name})."
+        )
+
+    mismatched = sorted(kid for kid in wrapped_ids if kid != configured_key_id)
+    if malformed:
+        raise CustodyKeyIdMismatchError(
+            f"Store custody key ID mismatch for tenant {tenant!r}: store holds a wrapped "
+            f"envelope with a missing or unreadable key ID, which cannot match this server's "
+            f"HEARTWOOD_KEY_CUSTODY_KEY_ID={configured_key_id!r}."
+        )
+    if mismatched:
+        if len(mismatched) == 1:
+            expected = mismatched[0]
+            raise CustodyKeyIdMismatchError(
+                f"Store custody key ID mismatch for tenant {tenant!r}: store holds wrapped "
+                f"envelopes under key ID {expected!r}, but this server is configured with "
+                f"HEARTWOOD_KEY_CUSTODY_KEY_ID={configured_key_id!r}. "
+                f"Set HEARTWOOD_KEY_CUSTODY_KEY_ID={expected} so every tool uses the same key ID."
+            )
+        ids_text = ", ".join(repr(kid) for kid in mismatched)
+        raise CustodyKeyIdMismatchError(
+            f"Store custody key ID mismatch for tenant {tenant!r}: store holds wrapped "
+            f"envelopes under key IDs {ids_text}, which do not match this server's "
+            f"HEARTWOOD_KEY_CUSTODY_KEY_ID={configured_key_id!r}. "
+            "Reconcile the store's custody keys and configure every tool with the same "
+            "HEARTWOOD_KEY_CUSTODY_KEY_ID."
+        )
+
+
+def _read_active_key_envelopes(path: Path, tenant: str) -> list[bytes]:
+    query = "SELECT dek FROM keys WHERE tenant=? AND state='active' AND dek IS NOT NULL"
+    conn: sqlite3.Connection | None = None
+    try:
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(query, (tenant,)).fetchall()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" in msg:
+                return []
+            if conn is not None:
+                conn.close()
+                conn = None
+            if "readonly" in msg or "unable to open" in msg:
+                conn = sqlite3.connect(str(path), timeout=5.0)
+                conn.execute("PRAGMA query_only=ON")
+                try:
+                    rows = conn.execute(query, (tenant,)).fetchall()
+                except sqlite3.OperationalError as inner:
+                    if "no such table" in str(inner).lower():
+                        return []
+                    raise
+            else:
+                raise
+        return [bytes(row[0]) for row in rows]
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _validate_store_custody_open(store, tenant: str, custodian: KeyCustodian) -> None:
+    # @fail-closed(mcp-custody-key-id): refuse to serve or write when active wrapped
+    # envelopes in this tenant belong to a different custody key ID.
+    envelopes = [
+        row["dek"]
+        for row in store.iter_keys(tenant)
+        if row["state"] == "active" and row["dek"] is not None
+    ]
+    _check_wrapped_key_ids(tenant, envelopes, custodian)
+
+
+def _validate_store_custody_path(
+    db_path: str | Path, tenant: str, custodian: KeyCustodian
+) -> None:
+    if db_path == ":memory:":
+        return
+    path = Path(db_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return
+    _check_wrapped_key_ids(tenant, _read_active_key_envelopes(path, tenant), custodian)
+
+
 def _configured_db_path() -> str | Path:
     path = os.environ.get("HEARTWOOD_DB_PATH", ":memory:")
     return path if path == ":memory:" else Path(path)
 
 
-def _configured_client(tenant: str, db_path: str | Path) -> Callable[[], Heartwood]:
+def _configured_client(
+    tenant: str, db_path: str | Path, *, key_custodian: KeyCustodian | None = None
+) -> Callable[[], Heartwood]:
     anchor_path = os.environ.get("HEARTWOOD_ANCHOR_PATH")
     anchor_root = os.environ.get("HEARTWOOD_ANCHOR_ROOT_FINGERPRINT", "")
 
     def open_client() -> Heartwood:
-        return Heartwood(
-            path=db_path,
-            tenant=tenant,
-            anchor_sink=LocalFileAnchorSink(anchor_path) if anchor_path else None,
-            anchor_root_fingerprints=anchor_root,
-        )
+        kwargs: dict[str, Any] = {
+            "path": db_path,
+            "tenant": tenant,
+            "anchor_sink": LocalFileAnchorSink(anchor_path) if anchor_path else None,
+            "anchor_root_fingerprints": anchor_root,
+        }
+        if key_custodian is not None:
+            kwargs["key_custodian"] = key_custodian
+        return Heartwood(**kwargs)
 
     return open_client
 
@@ -506,43 +658,62 @@ def build_server(db: Heartwood | None = None, backend: MemoryToolBackend | None 
     """
     tenant = db.tenant if db is not None else os.environ.get("HEARTWOOD_TENANT", "tenant:default")
     principal = _bound_principal(tenant, principal)
+    created_db = db is None
     if db is None:
-        db = _configured_client(tenant, _configured_db_path())()
-    backend = backend or MemoryToolBackend(db, principal=principal)
-    # @fail-closed(mcp-principal-memory-backend): a memory backend built for another
-    # principal, or for none, would list and edit files past this server's principal.
-    if backend.principal is None or principal_from(backend.principal) != principal:
-        raise ValueError("MCP memory backend must be built with principal= the server's principal")
-    api = MCPMemoryAPI(db, backend)
-    return _register_server(name, principal, lambda: api), db, backend
+        db_path = _configured_db_path()
+        custodian = custodian_from_env()
+        _validate_store_custody_path(db_path, tenant, custodian)
+        db = _configured_client(tenant, db_path, key_custodian=custodian)()
+    try:
+        _validate_store_custody_open(db.store, tenant, db.keys.custodian)
+        backend = backend or MemoryToolBackend(db, principal=principal)
+        # @fail-closed(mcp-principal-memory-backend): a memory backend built for another
+        # principal, or for none, would list and edit files past this server's principal.
+        if backend.principal is None or principal_from(backend.principal) != principal:
+            raise ValueError("MCP memory backend must be built with principal= the server's principal")
+        api = MCPMemoryAPI(db, backend)
+        return _register_server(name, principal, lambda: api), db, backend
+    except Exception:
+        if created_db:
+            db.close()
+        raise
 
 
 def _build_stdio_server():
     tenant = os.environ.get("HEARTWOOD_TENANT", "tenant:default")
     principal = _bound_principal(tenant, None)
     db_path = _configured_db_path()
-    open_client = _configured_client(tenant, db_path)
+    custodian = custodian_from_env()
+    _validate_store_custody_path(db_path, tenant, custodian)
+    open_client = _configured_client(tenant, db_path, key_custodian=custodian)
     lock = Lock()
     api: MCPMemoryAPI | None = None
     failed = False
+    failure_message: str | None = None
 
     def get_api() -> MCPMemoryAPI:
-        nonlocal api, failed
+        nonlocal api, failed, failure_message
         with lock:
             if api is None and not failed:
                 try:
                     with ExitStack() as cleanup:
                         db = open_client()
                         cleanup.callback(db.close)
+                        _validate_store_custody_open(db.store, tenant, db.keys.custodian)
                         backend = MemoryToolBackend(db, principal=principal)
                         api = MCPMemoryAPI(db, backend)
                         cleanup.pop_all()
+                except CustodyKeyIdMismatchError as exc:
+                    failed = True
+                    failure_message = str(exc)
+                    print(f"[heartwood-mcp] {exc}", file=sys.stderr)
                 except Exception as exc:
                     failed = True
                     print(f"[heartwood-mcp] initialization failed ({type(exc).__name__})", file=sys.stderr)
             if api is None:
                 raise RuntimeError(
-                    "Heartwood initialization failed. Check the server's store and model configuration "
+                    failure_message
+                    or "Heartwood initialization failed. Check the server's store and model configuration "
                     "and restart the server."
                 )
             return api

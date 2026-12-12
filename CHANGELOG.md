@@ -4,7 +4,15 @@ All notable changes to `heartwood-memory` are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- `heartwood connect` now normalizes bare `--tenant <name>` values to `tenant:<name>` before planning and previews the final `HEARTWOOD_TENANT` value, preventing generated local MCP configs from failing at server startup with a tenant mismatch error.
+- `heartwood connect` now requires a custody key ID in local mode (via `--key-id` or `HEARTWOOD_KEY_CUSTODY_KEY_ID`, never guessed) and writes `HEARTWOOD_KEY_CUSTODY_KEY_ID` literally into every generated config—including Codex's `[mcp_servers.heartwood.env]`—so tools with filtered environments cannot fall back to `env-root` and split store encryption.
+- The MCP server (`heartwood.adapters.mcp_server`) now refuses to start (and refuses writes if another process writes first) when the target tenant already holds active wrapped DEK envelopes under a different custody key ID or when custody is omitted for a wrapped store.
+- `heartwood connect` now checks Cursor executables or application/extension directories rather than treating a lone leftover `~/.cursor/mcp.json` (or a generic `agent` binary) as an installed Cursor instance, and strips `HEARTWOOD_KEY_CUSTODY_ROOT_B64` and `HEARTWOOD_TOKEN_*` by key name before probing `opencode --version`.
+
 ### Changed
+- `heartwood connect` now names the Copilot target `copilot` across both local and remote modes (keeping `vscode` as a documented alias), always writes `$COPILOT_HOME/mcp-config.json` (`~/.copilot/mcp-config.json`) with an explicit note that it targets Copilot CLI and the VS Code Copilot harness rather than VS Code's deprecated profile `mcp.json` or `.vscode/mcp.json`, renders dry-run previews as readable line-by-line diffs without echoing adjacent settings, and documents comma-separated tool names in `--help`.
+- MCP `remember` responses now include `created_by` alongside `recall` results.
 - Recall hits (including through MCP `recall`) now include `created_at` (ISO-8601 UTC) and `valid_until` (normalized to ISO-8601 UTC when parseable, raw for unparseable legacy rows, `null` when unset), `remember()` validates and normalizes `valid_from` and `valid_until` to ISO-8601 UTC (treating empty or whitespace-only values as unset, raising `ValueError` on unparseable values, and allowing unset windows for every kind), and the MCP `remember` tool accepts an optional `valid_until`.
 
 ## [0.2.13] - 2026-12-10

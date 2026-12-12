@@ -1,9 +1,9 @@
 # One memory for Claude Code and Codex on one repository
 
-Give both agents the same persistent Heartwood database and tenant. Give each
-writer a distinct identity. Heartwood signs each write and returns `created_by`
-on recall, so the next agent can see who recorded it. Both clients access the
-store through MCP.
+Give both agents the same persistent Heartwood database, tenant, and custody
+key ID. Give each writer a distinct identity. Heartwood signs each write and
+returns `created_by` on both `remember` and `recall`, so the next agent can see
+who recorded it. Both clients access the store through MCP.
 
 Agree on file ownership or use separate Git worktrees when agents work in
 parallel. Keep the shared SQLite file on one host's local disk.
@@ -44,8 +44,11 @@ Use the same absolute database path and tenant in both configs to share one
 store across working directories. Keep the database and its sidecars outside
 Git. Use one stable, base64url-encoded 32-byte root from your secret manager.
 Both clients need that root, including for read-only access to wrapped data.
-Use the existing root for an existing wrapped store. If it uses a custom
-`HEARTWOOD_KEY_CUSTODY_KEY_ID`, pass the same ID to both servers.
+Use the existing root for an existing wrapped store, and set the same
+`HEARTWOOD_KEY_CUSTODY_KEY_ID` (non-secret) in both server configs so Codex's
+filtered environment never falls back to a different key ID. The MCP server
+refuses to start when a store already holds wrapped envelopes under another
+key ID.
 
 Launching a client with the root can expose it to shell commands the agent
 runs. Any process with the root and access to the store can sign as any writer
@@ -67,6 +70,7 @@ reference in the config and the value in your secret manager.
       "env": {
         "HEARTWOOD_DB_PATH": "/absolute/path/to/project-memory/heartwood.db",
         "HEARTWOOD_TENANT": "tenant:my-project",
+        "HEARTWOOD_KEY_CUSTODY_KEY_ID": "local-root-v1",
         "HEARTWOOD_MCP_PRINCIPAL_ID": "agent:claude-code",
         "HEARTWOOD_MCP_ALLOWED_TOOLS": "recall,remember",
         "HEARTWOOD_KEY_CUSTODY_ROOT_B64": "${HEARTWOOD_KEY_CUSTODY_ROOT_B64}"
@@ -90,6 +94,7 @@ env_vars = ["HEARTWOOD_KEY_CUSTODY_ROOT_B64"]
 [mcp_servers.heartwood.env]
 HEARTWOOD_DB_PATH = "/absolute/path/to/project-memory/heartwood.db"
 HEARTWOOD_TENANT = "tenant:my-project"
+HEARTWOOD_KEY_CUSTODY_KEY_ID = "local-root-v1"
 HEARTWOOD_MCP_PRINCIPAL_ID = "agent:codex"
 HEARTWOOD_MCP_ALLOWED_TOOLS = "recall,remember"
 ```
