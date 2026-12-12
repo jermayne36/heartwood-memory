@@ -25,7 +25,7 @@ In the setup picker, select **heartwood**, then accept or change the local
 SQLite path and tenant. The default path is `$HERMES_HOME/heartwood.sqlite`;
 non-secret settings are saved to `$HERMES_HOME/heartwood.json`.
 Start a new Hermes session, then check `hermes memory status`.
-The plugin declares `heartwood-memory==0.2.14`; Hermes prepares that dependency
+The plugin declares `heartwood-memory==0.2.15`; Hermes prepares that dependency
 in its managed environment. Do not pip-install into an existing managed Hermes
 environment. The published adapter handles Hermes session switches directly.
 

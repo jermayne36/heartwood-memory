@@ -1,0 +1,106 @@
+
+=== heartwood recall listener stall diagnostic ===
+{"fail_count":1,"phys_footprint_mb":393.282,"pid":42725,"ps_rss_mb":484.922,"reason":"listener-stall","threading_active_count":3,"timestamp":"2026-12-12T10:41:54-08:00","torch_thread_count":4}
+--- Python thread stacks ---
+Current thread 0x000000016e907000 (most recent call first):
+  File "/private/tmp/claude-502/s/920818842595/scratchpad/hw215/heartwood/recall_service.py", line 2302 in _capture_listener_stall_diagnostics
+  File "/private/tmp/claude-502/s/920818842595/scratchpad/hw215/heartwood/recall_service.py", line 2450 in watch
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 982 in run
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1045 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1002 in _bootstrap
+
+Thread 0x0000000172937000 (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 331 in wait
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 629 in wait
+  File "/opt/homebrew/lib/python3.11/site-packages/tqdm/_monitor.py", line 69 in run
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1045 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1002 in _bootstrap
+
+Thread 0x000000020746d300 (most recent call first):
+  File "/private/tmp/claude-502/s/920818842595/scratchpad/hw215/tests/test_warm_recall.py", line 3155 in test_r2_watchdog_exits_on_stall
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/python.py", line 157 in pytest_pyfunc_call
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/python.py", line 1671 in runtest
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 178 in pytest_runtest_call
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 246 in <lambda>
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 344 in from_call
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 245 in call_and_report
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 136 in runtestprotocol
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 117 in pytest_runtest_protocol
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 367 in pytest_runtestloop
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 343 in _main
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 289 in wrap_session
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 336 in pytest_cmdline_main
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/config/__init__.py", line 175 in main
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/config/__init__.py", line 201 in console_main
+  File "/opt/homebrew/lib/python3.11/site-packages/pytest/__main__.py", line 9 in <module>
+  File "<frozen runpy>", line 88 in _run_code
+  File "<frozen runpy>", line 198 in _run_module_as_main
+
+
+=== heartwood recall listener stall diagnostic ===
+{"fail_count":2,"phys_footprint_mb":393.282,"pid":42725,"ps_rss_mb":484.922,"reason":"listener-stall","threading_active_count":3,"timestamp":"2026-12-12T10:41:54-08:00","torch_thread_count":4}
+--- Python thread stacks ---
+Current thread 0x000000016e907000 (most recent call first):
+  File "/private/tmp/claude-502/s/920818842595/scratchpad/hw215/heartwood/recall_service.py", line 2302 in _capture_listener_stall_diagnostics
+  File "/private/tmp/claude-502/s/920818842595/scratchpad/hw215/heartwood/recall_service.py", line 2450 in watch
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 982 in run
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1045 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1002 in _bootstrap
+
+Thread 0x0000000172937000 (most recent call first):
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 331 in wait
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 629 in wait
+  File "/opt/homebrew/lib/python3.11/site-packages/tqdm/_monitor.py", line 69 in run
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1045 in _bootstrap_inner
+  File "/opt/homebrew/Cellar/python@3.11/3.11.15_1/Frameworks/Python.framework/Versions/3.11/lib/python3.11/threading.py", line 1002 in _bootstrap
+
+Thread 0x000000020746d300 (most recent call first):
+  File "/private/tmp/claude-502/s/920818842595/scratchpad/hw215/tests/test_warm_recall.py", line 3155 in test_r2_watchdog_exits_on_stall
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/python.py", line 157 in pytest_pyfunc_call
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/python.py", line 1671 in runtest
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 178 in pytest_runtest_call
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 246 in <lambda>
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 344 in from_call
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 245 in call_and_report
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 136 in runtestprotocol
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/runner.py", line 117 in pytest_runtest_protocol
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 367 in pytest_runtestloop
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 343 in _main
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 289 in wrap_session
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/main.py", line 336 in pytest_cmdline_main
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_callers.py", line 121 in _multicall
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_manager.py", line 120 in _hookexec
+  File "/opt/homebrew/lib/python3.11/site-packages/pluggy/_hooks.py", line 512 in __call__
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/config/__init__.py", line 175 in main
+  File "/opt/homebrew/lib/python3.11/site-packages/_pytest/config/__init__.py", line 201 in console_main
+  File "/opt/homebrew/lib/python3.11/site-packages/pytest/__main__.py", line 9 in <module>
+  File "<frozen runpy>", line 88 in _run_code
+  File "<frozen runpy>", line 198 in _run_module_as_main
+
