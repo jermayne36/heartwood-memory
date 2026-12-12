@@ -99,7 +99,7 @@ def test_loopback_and_https_are_allowed(home, url):
     assert tomllib.loads((home / PATHS['codex']).read_text())['mcp_servers']['heartwood']['url'] == url
 
 
-@pytest.mark.parametrize('extra', [['--db', '/tmp/store'], ['--tenant', 'shared'], ['--project', '/tmp'], ['--check', '--write'], ['--token', 'sensitive-sentinel-ae31'], ['--write=sensitive-sentinel-ae31']])
+@pytest.mark.parametrize('extra', [['--db', '/tmp/store'], ['--tenant', 'shared'], ['--key-id', 'sensitive-sentinel-ae31'], ['--anchors', '/tmp/anchors.jsonl'], ['--anchor-root-fingerprint', 'sensitive-sentinel-ae31'], ['--project', '/tmp'], ['--check', '--write'], ['--token', 'sensitive-sentinel-ae31'], ['--write=sensitive-sentinel-ae31']])
 def test_incompatible_options_never_write_or_echo_unknown_values(home, capsys, extra):
     with pytest.raises(SystemExit) as error:
         main(['--remote', URL, '--write', *extra])
@@ -110,20 +110,30 @@ def test_incompatible_options_never_write_or_echo_unknown_values(home, capsys, e
 
 
 def test_presence_check_never_reads_token_values(home, monkeypatch, capsys):
+    forbidden = {
+        *VARIABLES.values(),
+        'HEARTWOOD_KEY_CUSTODY_ROOT_B64',
+        'HEARTWOOD_KEY_CUSTODY_KEY_ID',
+        'HEARTWOOD_ANCHOR_PATH',
+        'HEARTWOOD_ANCHOR_ROOT_FINGERPRINT',
+    }
+
     class KeysOnlySecrets(dict):
         def __getitem__(self, key):
-            assert key not in VARIABLES.values(), 'token value read'
+            assert key not in forbidden, 'secret or custody env read in remote mode'
             return super().__getitem__(key)
 
         def get(self, key, default=None):
-            assert key not in VARIABLES.values(), 'token value read'
+            assert key not in forbidden, 'secret or custody env read in remote mode'
             return super().get(key, default)
 
     environment = dict(os.environ)
-    for variable in VARIABLES.values():
+    for variable in forbidden:
         environment.pop(variable, None)
     environment['HEARTWOOD_TOKEN_CLAUDE_CODE'] = 'throwaway-token-sentinel-7c6a60c1'
     environment['HEARTWOOD_TOKEN_CURSOR'] = ''
+    environment['HEARTWOOD_KEY_CUSTODY_ROOT_B64'] = 'throwaway-root-sentinel'
+    environment['HEARTWOOD_KEY_CUSTODY_KEY_ID'] = 'throwaway-key-id'
     monkeypatch.setattr(os, 'environ', KeysOnlySecrets(environment))
     args = ['--remote', URL, '--tools', ','.join(GOLDEN)]
     main(args)
@@ -189,8 +199,8 @@ def test_opencode_v2_remote_container(home, monkeypatch):
 
 def test_remote_cli_output_does_not_contain_environment_tokens(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    for directory in ('.claude', '.codex', '.cursor', '.copilot'):
-        (tmp_path / directory).mkdir()
+    for directory in ('.claude', '.codex', '.cursor/extensions', '.copilot'):
+        (tmp_path / directory).mkdir(parents=True)
     tokens = {variable: 'test-token-' + os.urandom(32).hex() for variable in VARIABLES.values()}
     environment = {'HOME': str(tmp_path), 'PATH': '', 'PYTHONPATH': str(root), **tokens}
     for mode in ([], ['--write'], ['--check'], ['--write']):

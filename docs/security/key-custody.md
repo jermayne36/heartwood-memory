@@ -69,6 +69,41 @@ resolves them, including during recall. After that, every process that opens the
 shared store needs the same custody root and key ID, including read-only
 servers. Configure the shared root and key ID before the first write.
 
+### MCP Server Startup Validation
+
+When `heartwood.adapters.mcp_server` starts (and again at lazy initialization
+and before writes), it validates the custody configuration fail-closed without
+echoing `HEARTWOOD_KEY_CUSTODY_ROOT_B64`:
+
+- **Missing root:** if `HEARTWOOD_KEY_CUSTODY_KEY_ID` is set (or
+  `HEARTWOOD_KEY_CUSTODY_ROOT_B64` is explicitly set to an empty value), or if
+  the target tenant already holds active wrapped keys, the server refuses to
+  start rather than falling back to `raw-local`.
+- **Unexpanded variable reference:** if `HEARTWOOD_KEY_CUSTODY_ROOT_B64` looks
+  like an unexpanded `${...}` / `{env:...}` placeholder, the server refuses to
+  start and instructs launching the tool from a new terminal after the variable
+  is exported.
+- **Invalid base64 or wrong length:** values that are not valid base64/base64url
+  (including values wrapped in surrounding quotes or ending in a CR/LF line break
+  or whitespace—the error explicitly instructs removing quotes / trailing line
+  breaks without echoing the value) or that decode to fewer than 32 bytes are
+  refused with a specific message.
+- **Wrong key ID or wrong custody root:** when active wrapped keys already exist
+  for the tenant, the server verifies the key ID matches and test-unwraps one
+  existing active key with the configured root. A different key ID or a
+  different root under the same key ID refuses to start and writes nothing.
+
+To derive the non-secret `HEARTWOOD_ANCHOR_ROOT_FINGERPRINT` required for
+signed recall/erasure receipts and `heartwood verify-audit` without exposing the
+custody root or signing private key, run:
+
+```bash
+heartwood anchor-fingerprint \
+  --db /absolute/path/to/heartwood.db \
+  --anchors /absolute/path/to/audit-anchors.jsonl \
+  --key-id local-root-v1
+```
+
 ## Python API
 
 ```python
